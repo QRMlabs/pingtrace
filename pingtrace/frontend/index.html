@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PingTrace — Network Path & Latency Monitor</title>
+  <link rel="stylesheet" href="/static/themes.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>◉ PINGTRACE</span>
+    </div>
+
+    <!-- Target Selector & Add Target -->
+    <div class="controls-group">
+      <select id="targetSelect" title="Select Active Target"></select>
+      <input type="text" id="newHostInput" placeholder="Add IP or domain (e.g. 8.8.8.8)" size="24" />
+      <input type="text" id="newAliasInput" placeholder="Label (optional)" size="14" />
+      <button class="primary" id="addTargetBtn">+ Trace</button>
+      <button id="deleteTargetBtn" title="Remove selected target">✕</button>
+    </div>
+
+    <!-- Window, View Switcher & Theme Switcher -->
+    <div class="controls-group">
+      <select id="intervalSelect" title="Ping / Trace Interval">
+        <option value="0.5">Every 0.5s</option>
+        <option value="1" selected>Every 1s</option>
+        <option value="2">Every 2s</option>
+        <option value="5">Every 5s</option>
+        <option value="10">Every 10s</option>
+        <option value="15">Every 15s</option>
+        <option value="30">Every 30s</option>
+        <option value="60">Every 60s</option>
+        <option value="120">Every 120s</option>
+        <option value="240">Every 240s</option>
+        <option value="480">Every 480s</option>
+        <option value="600">Every 600s</option>
+      </select>
+
+      <select id="windowSelect" title="Time Window">
+        <option value="5">Last 5m</option>
+        <option value="15" selected>Last 15m</option>
+        <option value="60">Last 1h</option>
+        <option value="360">Last 6h</option>
+        <option value="1440">Last 24h</option>
+      </select>
+
+      <div class="segmented" id="viewSwitcher">
+        <button data-view="split" class="active">Split View</button>
+        <button data-view="compact">Row View</button>
+        <button data-view="terminal">Terminal / NOC</button>
+      </div>
+
+      <select id="themeSelect" title="Color Theme">
+        <option value="midnight" selected>Theme: Midnight (Dark)</option>
+        <option value="terminal">Theme: NOC Terminal</option>
+        <option value="nord">Theme: Nord Dark</option>
+        <option value="light">Theme: Classic Light</option>
+      </select>
+    </div>
+  </header>
+
+  <!-- Mode 1 & 2: Split View & Compact Row View -->
+  <main class="workspace" id="standardWorkspace">
+    <section class="panel-table">
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 32px;"><input type="checkbox" id="selectAllHops" title="Toggle all graphs" /></th>
+            <th>Hop</th>
+            <th>Status</th>
+            <th>IP Address</th>
+            <th>Hostname</th>
+            <th>Avg</th>
+            <th>Min</th>
+            <th>Max</th>
+            <th>Cur</th>
+            <th>Jitter</th>
+            <th>PL%</th>
+            <th>Latency Range (Green &lt; Warn &lt; Bad)</th>
+          </tr>
+        </thead>
+        <tbody id="hopTableBody"></tbody>
+      </table>
+    </section>
+
+    <section class="panel-charts" id="chartsPanel">
+      <div id="chartsEmptyMsg" style="color: var(--text-muted); padding: 12px;">
+        Check one or more hops in the table above to display stacked time-series latency &amp; packet-loss graphs.
+      </div>
+      <div id="chartsContainer"></div>
+    </section>
+  </main>
+
+  <!-- Mode 3: Terminal / NOC View (PowerShell Watchlist Style) -->
+  <main class="terminal-view hidden" id="terminalWorkspace">
+    <div style="margin-bottom: 14px; color: #888; font-size: 13px;">
+      LIVE WATCHLIST &nbsp;|&nbsp; <span id="terminalClock"></span> &nbsp;|&nbsp;
+      <label style="cursor: pointer;">
+        <input type="checkbox" id="terminalAllTargets" checked /> Show all monitored targets
+      </label>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 240px;">Address</th>
+          <th style="width: 110px;">Status</th>
+          <th style="width: 110px;">Time</th>
+          <th style="width: 150px;">Since</th>
+          <th style="width: 220px;">History</th>
+          <th>Target / Hop</th>
+        </tr>
+      </thead>
+      <tbody id="terminalTableBody"></tbody>
+    </table>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
+

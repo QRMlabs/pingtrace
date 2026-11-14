@@ -1,0 +1,253 @@
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from backend import db
+from backend.worker import trace_manager
+
+
+class TargetCreate(BaseModel):
+    host: str = Field(..., min_length=1, max_length=255)
+    alias: str | None = Field(default=None, max_length=255)
+    interval_sec: float = Field(default=1.0, ge=0.5, le=600.0)
+    warn_ms: float = Field(default=100.0, ge=1.0)
+    bad_ms: float = Field(default=200.0, ge=1.0)
+    fail_threshold: int = Field(default=3, ge=1, le=20)
+    recover_threshold: int = Field(default=2, ge=1, le=20)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await db.init_pool()
+    await trace_manager.start()
+    yield
+    await trace_manager.stop()
+    await db.close_pool()
+
+
+app = FastAPI(title="PingTrace", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory="frontend"), name="static")
+
+
+@app.get("/")
+async def serve_index():
+    return FileResponse("frontend/index.html")
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/targets")
+async def list_targets():
+    p = await db.init_pool()
+    rows = await p.fetch("SELECT * FROM targets ORDER BY id ASC")
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/targets", status_code=201)
+async def create_target(payload: TargetCreate):
+    p = await db.init_pool()
+    host = payload.host.strip()
+    alias = payload.alias.strip() if payload.alias else None
+    try:
+        row = await p.fetchrow(
+            """
+            INSERT INTO targets (host, alias, interval_sec, warn_ms, bad_ms, fail_threshold, recover_threshold)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING *
+            """,
+            host,
+            alias,
+            payload.interval_sec,
+            payload.warn_ms,
+            payload.bad_ms,
+            payload.fail_threshold,
+            payload.recover_threshold,
+        )
+        return dict(row)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not add target: {exc}")
+
+
+class TargetUpdate(BaseModel):
+    interval_sec: float | None = Field(default=None, ge=0.5, le=600.0)
+    warn_ms: float | None = Field(default=None, ge=1.0)
+    bad_ms: float | None = Field(default=None, ge=1.0)
+
+
+@app.patch("/api/targets/{target_id}")
+async def update_target(target_id: int, payload: TargetUpdate):
+    p = await db.init_pool()
+    row = await p.fetchrow("SELECT * FROM targets WHERE id = $1", target_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Target not found")
+
+    new_interval = payload.interval_sec if payload.interval_sec is not None else row["interval_sec"]
+    new_warn = payload.warn_ms if payload.warn_ms is not None else row["warn_ms"]
+    new_bad = payload.bad_ms if payload.bad_ms is not None else row["bad_ms"]
+
+    updated = await p.fetchrow(
+        """
+        UPDATE targets
+        SET interval_sec = $1, warn_ms = $2, bad_ms = $3
+        WHERE id = $4
+        RETURNING *
+        """,
+        new_interval,
+        new_warn,
+        new_bad,
+        target_id,
+    )
+    return dict(updated)
+
+
+@app.delete("/api/targets/{target_id}")
+async def delete_target(target_id: int):
+    p = await db.init_pool()
+    res = await p.execute("DELETE FROM targets WHERE id = $1", target_id)
+    if res == "DELETE 0":
+        raise HTTPException(status_code=404, detail="Target not found")
+    return {"deleted": target_id}
+
+
+@app.get("/api/targets/{target_id}/summary")
+async def get_target_summary(target_id: int, window_minutes: int = 15):
+    """Returns live hop states merged with rolling Min/Avg/Max/Jitter/PL% stats."""
+    p = await db.init_pool()
+    target = await p.fetchrow("SELECT * FROM targets WHERE id = $1", target_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Target not found")
+
+    rows = await p.fetch(
+        """
+        WITH stats AS (
+            SELECT
+                hop_number,
+                MIN(rtt_ms) AS min_ms,
+                AVG(rtt_ms) AS avg_ms,
+                MAX(rtt_ms) AS max_ms,
+                COALESCE(STDDEV(rtt_ms), 0) AS jitter_ms,
+                (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
+            FROM ping_samples
+            WHERE target_id = $1
+              AND time >= NOW() - ($2 || ' minutes')::interval
+            GROUP BY hop_number
+        )
+        SELECT
+            hs.hop_number,
+            hs.ip_address,
+            hs.hostname,
+            hs.status,
+            hs.last_rtt_ms,
+            hs.state_changed_at,
+            hs.updated_at,
+            s.min_ms,
+            s.avg_ms,
+            s.max_ms,
+            s.jitter_ms,
+            COALESCE(s.pl_pct, 0.0) AS pl_pct
+        FROM hop_states hs
+        LEFT JOIN stats s ON s.hop_number = hs.hop_number
+        WHERE hs.target_id = $1
+        ORDER BY hs.hop_number ASC
+        """,
+        target_id,
+        str(window_minutes),
+    )
+
+    hops = []
+    for r in rows:
+        item = dict(r)
+        # Attach cached reverse DNS if worker resolved it in memory
+        cached_dns = trace_manager._dns_cache.get(item["ip_address"])
+        if cached_dns and not item["hostname"]:
+            item["hostname"] = cached_dns
+        hops.append(item)
+
+    return {"target": dict(target), "hops": hops}
+
+
+@app.get("/api/states")
+async def get_all_states():
+    """Flat list of all hops across all targets (used by Terminal / NOC watchlist mode)."""
+    p = await db.init_pool()
+    rows = await p.fetch(
+        """
+        SELECT hs.*, t.host AS target_host, t.alias AS target_alias
+        FROM hop_states hs
+        JOIN targets t ON t.id = hs.target_id
+        WHERE t.is_active = TRUE
+        ORDER BY hs.target_id ASC, hs.hop_number ASC
+        """
+    )
+    results = []
+    for r in rows:
+        item = dict(r)
+        cached_dns = trace_manager._dns_cache.get(item["ip_address"])
+        if cached_dns and not item["hostname"]:
+            item["hostname"] = cached_dns
+        results.append(item)
+    return results
+
+
+@app.get("/api/targets/{target_id}/history")
+async def get_target_history(target_id: int, window_minutes: int = 15):
+    """Returns time-series samples grouped by hop for stacked uPlot charts."""
+    p = await db.init_pool()
+    # Dynamically bucket data if viewing > 60 minutes so charts stay snappy
+    bucket_sec = 0.5 if window_minutes <= 15 else (1 if window_minutes <= 60 else (10 if window_minutes <= 360 else 60))
+
+    rows = await p.fetch(
+        """
+        SELECT
+            time_bucket(($1 || ' seconds')::interval, time) AS bucket,
+            hop_number,
+            AVG(rtt_ms) AS rtt_ms,
+            (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
+        FROM ping_samples
+        WHERE target_id = $2
+          AND time >= NOW() - ($3 || ' minutes')::interval
+        GROUP BY bucket, hop_number
+        ORDER BY bucket ASC, hop_number ASC
+        """,
+        str(bucket_sec),
+        target_id,
+        str(window_minutes),
+    )
+
+    by_hop: dict[int, dict] = {}
+    for r in rows:
+        h = r["hop_number"]
+        if h not in by_hop:
+            by_hop[h] = {"timestamps": [], "rtt": [], "pl": []}
+        by_hop[h]["timestamps"].append(round(r["bucket"].timestamp(), 2))
+        by_hop[h]["rtt"].append(round(r["rtt_ms"], 2) if r["rtt_ms"] is not None else None)
+        by_hop[h]["pl"].append(round(r["pl_pct"], 1))
+
+    return {"target_id": target_id, "hops": by_hop}
+
+
+@app.websocket("/ws/live")
+async def websocket_live(ws: WebSocket):
+    await ws.accept()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+
+    async def on_sweep(payload: dict):
+        if not queue.full():
+            await queue.put(payload)
+
+    trace_manager.add_listener(on_sweep)
+    try:
+        while True:
+            data = await queue.get()
+            await ws.send_json(data)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        trace_manager.remove_listener(on_sweep)
+
