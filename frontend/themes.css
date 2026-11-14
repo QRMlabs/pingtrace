@@ -1,4 +1,4 @@
-i:root, [data-theme="midnight"] {
+:root, [data-theme="midnight"] {
   --bg-app: #0b1120;
   --bg-panel: #111827;
   --bg-header: #1e293b;
@@ -18,7 +18,7 @@ i:root, [data-theme="midnight"] {
   --avg-marker: #38bdf8;
   --cur-marker: #facc15;
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
 
 [data-theme="terminal"] {
@@ -40,8 +40,8 @@ i:root, [data-theme="midnight"] {
   --whisker-color: #00ff41;
   --avg-marker: #ffffff;
   --cur-marker: #ffff00;
-  --font-ui: "JetBrains Mono", "Fira Code", Consolas, monospace;
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  --font-ui: var(--font-mono);
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
 
 [data-theme="nord"] {
@@ -64,7 +64,7 @@ i:root, [data-theme="midnight"] {
   --avg-marker: #88c0d0;
   --cur-marker: #ebcb8b;
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
 
 [data-theme="light"] {
@@ -87,7 +87,17 @@ i:root, [data-theme="midnight"] {
   --avg-marker: #0284c7;
   --cur-marker: #d97706;
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
+}
+
+/* Shared row rhythm for every table view (Split, Row, Terminal).
+   Line height is tuned so box-drawing characters (├ │ └) touch row-to-row and the
+   ASCII tree reads as one continuous line. Tweak here to loosen/tighten everything. */
+:root {
+  --row-line-height: 1.2;
+  --row-pad-y: 0px;
+  --row-pad-x: 10px;
+  --group-gap: 8px;
 }
 
 * {
@@ -214,9 +224,28 @@ th {
 }
 
 td {
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--border-color);
+  padding: var(--row-pad-y) var(--row-pad-x);
+  line-height: var(--row-line-height);
   white-space: nowrap;
+  vertical-align: middle;
+}
+
+td input[type="checkbox"] {
+  display: block;
+  margin: 0;
+  padding: 0;
+  height: 12px;
+  width: 12px;
+}
+
+/* Spacer row between target groups (Row View & Terminal View) */
+tr.group-spacer td {
+  height: var(--group-gap);
+  padding: 0;
+}
+
+tr.group-spacer:hover {
+  background: transparent;
 }
 
 tr:hover {
@@ -245,7 +274,7 @@ tr.selected {
 .mini-graph {
   position: relative;
   width: 240px;
-  height: 18px;
+  height: 13px;
   border-radius: 3px;
   overflow: hidden;
   border: 1px solid var(--border-color);
@@ -258,24 +287,24 @@ tr.selected {
 
 .whisker-line {
   position: absolute;
-  top: 8px;
+  top: 5px;
   height: 2px;
   background: var(--whisker-color);
 }
 
 .avg-tick {
   position: absolute;
-  top: 4px;
+  top: 1px;
   width: 3px;
-  height: 10px;
+  height: 9px;
   background: var(--avg-marker);
 }
 
 .cur-tick {
   position: absolute;
-  top: 2px;
+  top: 0;
   width: 2px;
-  height: 14px;
+  height: 11px;
   background: var(--cur-marker);
 }
 
@@ -331,10 +360,7 @@ tr.selected {
   padding-bottom: 10px;
 }
 
-.terminal-view td {
-  border-bottom: none;
-  padding: 5px 10px;
-}
+/* Terminal rows use the shared --row-* rhythm defined at the top */
 
 .terminal-view tr:hover {
   background: #0a0a0a;
@@ -355,69 +381,11 @@ tr.tree-parent:hover {
   background: var(--bg-hover);
 }
 
-.tree-branch {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  user-select: none;
-  margin-right: 6px;
-}
-
-tr.tree-child td {
-  padding-top: 3px;
-  padding-bottom: 3px;
-  border-bottom: none;
-}
-
-tr.tree-child-last td {
-  padding-top: 3px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--border-color);
-}
-
+/* ASCII connector prefix (├─ / └─). Never let it wrap or be selected. */
+.tree-branch,
 .tree-branch-indent {
   color: var(--text-muted);
   font-family: var(--font-mono);
   white-space: pre;
   user-select: none;
-  margin-right: 6px;
-}
-
-/* Ultra-compact vertical spacing for Row View tree branches */
-tr.tree-parent td {
-  padding-top: 4px;
-  padding-bottom: 4px;
-  line-height: 1.1;
-}
-
-tr.tree-child td,
-tr.tree-child-last td {
-  padding-top: 1px;
-  padding-bottom: 1px;
-  line-height: 1.05;
-}
-
-tr.tree-child-last td {
-  padding-bottom: 4px;
-}
-
-tr.tree-child .mini-graph,
-tr.tree-child-last .mini-graph {
-  height: 13px;
-}
-
-tr.tree-child .whisker-line,
-tr.tree-child-last .whisker-line {
-  top: 6px;
-}
-
-tr.tree-child .avg-tick,
-tr.tree-child-last .avg-tick {
-  top: 2px;
-  height: 9px;
-}
-
-tr.tree-child .cur-tick,
-tr.tree-child-last .cur-tick {
-  top: 1px;
-  height: 11px;
 }

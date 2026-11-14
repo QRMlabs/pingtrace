@@ -252,8 +252,14 @@ async function refreshSummaryNow() {
     );
 
     tbody.innerHTML = "";
-    summaries.forEach((data) => {
+    summaries.forEach((data, groupIdx) => {
       if (!data) return;
+      if (groupIdx > 0) {
+        const spacer = document.createElement("tr");
+        spacer.className = "group-spacer";
+        spacer.innerHTML = `<td colspan="12"></td>`;
+        tbody.appendChild(spacer);
+      }
       const t = data.target;
       const hops = data.hops || [];
       const destHop = hops.length > 0 ? hops.at(-1) : null;
@@ -295,7 +301,7 @@ async function refreshSummaryNow() {
       if (!isCollapsed) {
         hops.forEach((h, idx) => {
           const isLast = idx === hops.length - 1;
-          const prefix = isLast ? "  └─" : "  ├─";
+          const prefix = isLast ? "└─ " : "├─ ";
           const tr = document.createElement("tr");
           tr.className = isLast ? "tree-child-last" : "tree-child";
           tr.innerHTML = renderHopRowHTML(h, t, prefix);
@@ -685,7 +691,7 @@ async function refreshTerminalViewNow() {
     // 2. Indented ASCII Tree Child Hops (including destination hop at └─)
     hops.forEach((h, idx) => {
       const isLast = idx === hops.length - 1;
-      const branch = isLast ? "  └─" : "  ├─";
+      const branch = isLast ? "└─" : "├─";
       const hUp = h.status === "UP";
       const hColor = hUp ? "#00ff41" : "#ff3333";
       const hTime = h.last_rtt_ms != null ? `${Math.round(h.last_rtt_ms)} ms` : "—";
@@ -706,7 +712,8 @@ async function refreshTerminalViewNow() {
 
     // Subtle spacer row between target trees
     const spacer = document.createElement("tr");
-    spacer.innerHTML = `<td colspan="6" style="height:8px"></td>`;
+    spacer.className = "group-spacer";
+    spacer.innerHTML = `<td colspan="6"></td>`;
     tbody.appendChild(spacer);
   });
 }

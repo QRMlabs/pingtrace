@@ -76,7 +76,7 @@ how long? not sure. I have kids and they distract me a lot. All I know is that i
 
 ### Things I want to do
 #### Sessions
-Right now this is great for ad-hoc, becaus I can build it, use it, and destory it when I'm done. Mission accomplished. But what if I put this on an internal server and my friend Bob wants to monitor the yahoo stocks page? well if he adds it, I see it also. I might not want to. Seems like this is a good case for sessionizing things.
+Right now this is great for ad-hoc, because I can build it, use it, and destory it when I'm done. Mission accomplished. But what if I put this on an internal server and my friend Bob wants to monitor the yahoo stocks page? well if he adds it, I see it also. I might not want to. Seems like this is a good case for sessionizing things.
 
 #### Authentication
 OK I don't really want to do this at all, but SOMEONE is going to put this somewhere it really shouldn't be and then someone else is gonna pop something... and it also seems like a good way to use session-based iterations of it. It also serves as a form of "control" so that Bob doesn't tell 500 of my other friends to "go check out this server" and then if 500 people add 2 targets my poor engine container is pinging over 1000 hosts or worse. So, yeah, as much as I hate the idea of tackling authentication in a meaningful and best-practice way, it seems like we need a control point and way to separate user spaces. 
@@ -95,8 +95,33 @@ since we're using nginx, is there a way I can roll a TLS cert so we can use http
 ### clone
 clone the repo
 
+### configure (optional, but please at least change the password)
+Settings live in a `.env` file next to `compose.yml`. Start from the example:
+
+```sh
+cp .env.example .env
+```
+
+Then edit `.env`. If you skip this, everything falls back to the defaults below.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `POSTGRES_USER` | `pingtrace` | database user |
+| `POSTGRES_PASSWORD` | `pingtrace_secret_password` | database password. change it |
+| `POSTGRES_DB` | `pingtrace` | database name |
+| `PINGTRACE_BIND` | `0.0.0.0` | host address the web UI listens on (`127.0.0.1` = this machine only) |
+| `PINGTRACE_PORT` | `8080` | host port the web UI listens on |
+| `PINGTRACE_MAX_HOPS` | `30` | max hops (TTL) mtr will probe |
+| `PINGTRACE_MTR_TIMEOUT` | `10` | seconds before a stuck mtr run gets killed |
+| `PINGTRACE_DB_POOL_SIZE` | `10` | max database connections the app opens |
+| `COMPOSE_PROJECT_NAME` | `pingtrace` | prefix for container names (`pingtrace-db`, `pingtrace-app`) |
+
+**Heads up:** the `POSTGRES_*` values only take effect the *first* time the database volume gets created. If you change them later, either change them inside Postgres yourself or wipe the data with `docker compose down -v` (this deletes all your ping history).
+
+`.env` is in `.gitignore`, so your password won't get committed.
+
 ### build
 docker compose up -d
 
 ### use
-use your browser! http://127.0.0.1:8080 if you're running it locally on a docker. If you put this somewhere else, edit the URL to suit your needs.
+use your browser! http://127.0.0.1:8080 if you're running it locally on a docker (or whatever `PINGTRACE_PORT` you set). If you put this somewhere else, edit the URL to suit your needs.
