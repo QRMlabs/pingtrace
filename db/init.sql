@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS targets (
     id SERIAL PRIMARY KEY,
     host VARCHAR(255) NOT NULL UNIQUE,
     alias VARCHAR(255),
+    protocol VARCHAR(8) NOT NULL DEFAULT 'icmp', -- 'icmp', 'udp', or 'tcp'
     interval_sec REAL NOT NULL DEFAULT 1.0,
     warn_ms REAL NOT NULL DEFAULT 100.0,
     bad_ms REAL NOT NULL DEFAULT 200.0,

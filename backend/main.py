@@ -1,4 +1,6 @@
 import asyncio
+import math
+import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -196,11 +198,17 @@ async def get_all_states():
 
 
 @app.get("/api/targets/{target_id}/history")
-async def get_target_history(target_id: int, window_minutes: int = 15):
-    """Returns time-series samples grouped by hop for stacked uPlot charts."""
+async def get_target_history(target_id: int, window_minutes: int = 15, max_points: int | None = None):
+    """Returns time-series samples grouped by hop for stacked charts / sparklines.
+
+    max_points caps the number of buckets per hop (e.g. the terminal sparklines only need ~100),
+    which keeps the payload and query cost small regardless of how much data is in the window.
+    """
     p = await db.init_pool()
     # Dynamically bucket data if viewing > 60 minutes so charts stay snappy
     bucket_sec = 0.5 if window_minutes <= 15 else (1 if window_minutes <= 60 else (10 if window_minutes <= 360 else 60))
+    if max_points and max_points > 0:
+        bucket_sec = max(bucket_sec, math.ceil(window_minutes * 60 / max_points))
 
     rows = await p.fetch(
         """
@@ -229,7 +237,9 @@ async def get_target_history(target_id: int, window_minutes: int = 15):
         by_hop[h]["rtt"].append(round(r["rtt_ms"], 2) if r["rtt_ms"] is not None else None)
         by_hop[h]["pl"].append(round(r["pl_pct"], 1))
 
-    return {"target_id": target_id, "hops": by_hop}
+    # server_time lets the browser anchor the chart X-axis to the server's clock, so a skewed
+    # container/VM clock (e.g. podman machine after laptop sleep) can't push all data off-chart.
+    return {"target_id": target_id, "server_time": time.time(), "hops": by_hop}
 
 
 @app.websocket("/ws/live")
@@ -244,9 +254,13 @@ async def websocket_live(ws: WebSocket):
     trace_manager.add_listener(on_sweep)
     try:
         while True:
-            data = await queue.get()
-            await ws.send_json(data)
-    except WebSocketDisconnect:
+            try:
+                data = await asyncio.wait_for(queue.get(), timeout=10)
+            except asyncio.TimeoutError:
+                # Heartbeat so the browser can detect a dead/half-open socket and reconnect
+                data = {"type": "heartbeat"}
+            await asyncio.wait_for(ws.send_json(data), timeout=10)
+    except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
         pass
     finally:
         trace_manager.remove_listener(on_sweep)

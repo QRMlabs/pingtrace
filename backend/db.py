@@ -10,10 +10,26 @@ DATABASE_URL = os.getenv(
 pool: asyncpg.Pool | None = None
 
 
+# Lightweight idempotent migrations for databases created by older versions of init.sql
+# (init.sql only runs the very first time the pgdata volume is created).
+MIGRATIONS = [
+    "ALTER TABLE targets ADD COLUMN IF NOT EXISTS protocol VARCHAR(8) NOT NULL DEFAULT 'icmp'",
+]
+
+
 async def init_pool() -> asyncpg.Pool:
     global pool
     if pool is None:
-        pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=10)
+        pool = await asyncpg.create_pool(
+            DATABASE_URL,
+            min_size=2,
+            max_size=int(os.getenv("PINGTRACE_DB_POOL_SIZE", "10")),
+            # Never let a single stuck query hold a pooled connection forever
+            command_timeout=15,
+        )
+        async with pool.acquire() as conn:
+            for stmt in MIGRATIONS:
+                await conn.execute(stmt)
     return pool
 
 
@@ -53,7 +69,7 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
 
     live_hops = []
 
-    async with p.acquire() as conn:
+    async with p.acquire(timeout=10) as conn:
         async with conn.transaction():
             for hub in hubs:
                 hop_num = int(hub["count"])

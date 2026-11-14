@@ -4,6 +4,42 @@ let currentView = "split";
 let windowMinutes = 15;
 let selectedHops = new Set();
 let chartInstances = {};
+let serverClockOffsetSec = 0; // browser clock minus server clock
+
+// --- Request helpers ---
+// Every fetch gets a timeout so a hung request can never wedge a refresh loop forever.
+function apiFetch(url, opts = {}, timeoutMs = 10000) {
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
+}
+
+// Wrap a refresh function so at most one run is in flight. Calls that arrive while it's
+// running collapse into a single follow-up run, instead of piling up unbounded requests
+// (which used to slowly overwhelm the backend and make the UI appear to freeze).
+function coalesce(fn) {
+  let running = null;
+  let pending = false;
+  return function () {
+    if (running) {
+      pending = true;
+      return running;
+    }
+    running = (async () => {
+      try {
+        do {
+          pending = false;
+          try {
+            await fn();
+          } catch (err) {
+            console.warn(`${fn.name} failed:`, err);
+          }
+        } while (pending);
+      } finally {
+        running = null;
+      }
+    })();
+    return running;
+  };
+}
 
 // --- Theme Management ---
 const themeSelect = document.getElementById("themeSelect");
@@ -49,7 +85,7 @@ document.querySelectorAll("#viewSwitcher button").forEach((btn) => {
 
 // --- Target Management ---
 async function loadTargets() {
-  const res = await fetch("/api/targets");
+  const res = await apiFetch("/api/targets");
   targets = await res.json();
   const select = document.getElementById("targetSelect");
   select.innerHTML = "";
@@ -89,7 +125,7 @@ document.getElementById("targetSelect").addEventListener("change", async (e) => 
 document.getElementById("intervalSelect").addEventListener("change", async (e) => {
   if (!activeTargetId) return;
   const interval_sec = Number(e.target.value);
-  const res = await fetch(`/api/targets/${activeTargetId}`, {
+  const res = await apiFetch(`/api/targets/${activeTargetId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ interval_sec }),
@@ -116,7 +152,7 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
   const alias = document.getElementById("newAliasInput").value.trim();
   if (!host) return;
 
-  const res = await fetch("/api/targets", {
+  const res = await apiFetch("/api/targets", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ host, alias: alias || null }),
@@ -134,7 +170,7 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
 
 document.getElementById("deleteTargetBtn").addEventListener("click", async () => {
   if (!activeTargetId) return;
-  await fetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
+  await apiFetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
   activeTargetId = null;
   selectedHops.clear();
   await loadTargets();
@@ -203,7 +239,7 @@ function renderHopRowHTML(h, targetObj, treePrefix = "") {
   `;
 }
 
-async function refreshSummary() {
+async function refreshSummaryNow() {
   if (!activeTargetId) return;
   const tbody = document.getElementById("hopTableBody");
 
@@ -211,7 +247,7 @@ async function refreshSummary() {
   if (currentView === "compact" && targets.length > 0) {
     const summaries = await Promise.all(
       targets.map((t) =>
-        fetch(`/api/targets/${t.id}/summary?window_minutes=${windowMinutes}`).then((r) => (r.ok ? r.json() : null))
+        apiFetch(`/api/targets/${t.id}/summary?window_minutes=${windowMinutes}`).then((r) => (r.ok ? r.json() : null))
       )
     );
 
@@ -279,7 +315,7 @@ async function refreshSummary() {
   }
 
   // Standard Split View: Single active target table with multi-select checkboxes
-  const res = await fetch(`/api/targets/${activeTargetId}/summary?window_minutes=${windowMinutes}`);
+  const res = await apiFetch(`/api/targets/${activeTargetId}/summary?window_minutes=${windowMinutes}`);
   if (!res.ok) return;
   const data = await res.json();
 
@@ -312,6 +348,8 @@ async function refreshSummary() {
   });
 }
 
+const refreshSummary = coalesce(refreshSummaryNow);
+
 document.getElementById("selectAllHops").addEventListener("change", (e) => {
   const checkboxes = document.querySelectorAll("#hopTableBody input[type='checkbox']");
   if (e.target.checked) {
@@ -324,7 +362,6 @@ document.getElementById("selectAllHops").addEventListener("change", (e) => {
 });
 
 // --- Render Stacked Canvas Charts (Split View) ---
-let isChartFetching = false;
 
 function getTickStepSeconds(winMinutes) {
   if (winMinutes <= 5) return 30;        // Every 30s (12:36:00, 12:36:30)
@@ -366,7 +403,7 @@ function drawHopCanvas(canvas, seriesData, target) {
   const maxRtt = Math.max(validRtts.length ? Math.max(...validRtts) * 1.2 : 50, (target?.warn_ms || 100) * 1.2, 10);
 
   // Sliding real-time X-axis locked to [now - window, now]
-  const nowSec = Date.now() / 1000;
+  const nowSec = Date.now() / 1000 - serverClockOffsetSec;
   const windowSec = windowMinutes * 60;
   const startSec = nowSec - windowSec;
 
@@ -482,8 +519,8 @@ function drawHopCanvas(canvas, seriesData, target) {
   ctx.restore();
 }
 
-async function refreshCharts() {
-  if (currentView !== "split" || !activeTargetId || isChartFetching) return;
+async function refreshChartsNow() {
+  if (currentView !== "split" || !activeTargetId) return;
   const container = document.getElementById("chartsContainer");
   const emptyMsg = document.getElementById("chartsEmptyMsg");
 
@@ -494,46 +531,43 @@ async function refreshCharts() {
   }
   emptyMsg.classList.add("hidden");
 
-  isChartFetching = true;
-  try {
-    const res = await fetch(`/api/targets/${activeTargetId}/history?window_minutes=${windowMinutes}`);
-    if (!res.ok) return;
-    const hist = await res.json();
-    const activeTarget = targets.find((t) => t.id === activeTargetId);
+  const res = await apiFetch(`/api/targets/${activeTargetId}/history?window_minutes=${windowMinutes}`);
+  if (!res.ok) return;
+  const hist = await res.json();
+  if (hist.server_time) serverClockOffsetSec = Date.now() / 1000 - hist.server_time;
+  const activeTarget = targets.find((t) => t.id === activeTargetId);
 
-    const sortedHops = Array.from(selectedHops).sort((a, b) => a - b);
+  const sortedHops = Array.from(selectedHops).sort((a, b) => a - b);
 
-    Array.from(container.children).forEach((el) => {
-      const hopId = Number(el.dataset.hop);
-      if (!selectedHops.has(hopId)) el.remove();
-    });
+  Array.from(container.children).forEach((el) => {
+    const hopId = Number(el.dataset.hop);
+    if (!selectedHops.has(hopId)) el.remove();
+  });
 
-    sortedHops.forEach((hopNum) => {
-      const seriesData = hist.hops[hopNum];
-      if (!seriesData || seriesData.timestamps.length === 0) return;
+  sortedHops.forEach((hopNum) => {
+    const seriesData = hist.hops[hopNum];
+    if (!seriesData || seriesData.timestamps.length === 0) return;
 
-      let card = container.querySelector(`[data-hop="${hopNum}"]`);
-      if (!card) {
-        card = document.createElement("div");
-        card.className = "chart-card";
-        card.dataset.hop = hopNum;
-        card.innerHTML = `
-          <div class="chart-card-header">
-            <strong>Hop #${hopNum} — Latency (ms) &amp; Packet Loss (%)</strong>
-            <span class="chart-window-label">Window: ${windowMinutes}m</span>
-          </div>
-          <canvas id="canvas-hop-${hopNum}"></canvas>
-        `;
-        container.appendChild(card);
-      } else {
-        card.querySelector(".chart-window-label").textContent = `Window: ${windowMinutes}m`;
-      }
-      drawHopCanvas(document.getElementById(`canvas-hop-${hopNum}`), seriesData, activeTarget);
-    });
-  } finally {
-    isChartFetching = false;
-  }
+    let card = container.querySelector(`[data-hop="${hopNum}"]`);
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "chart-card";
+      card.dataset.hop = hopNum;
+      card.innerHTML = `
+        <div class="chart-card-header">
+          <strong>Hop #${hopNum} — Latency (ms) &amp; Packet Loss (%)</strong>
+          <span class="chart-window-label">Window: ${windowMinutes}m</span>
+        </div>
+        <canvas id="canvas-hop-${hopNum}"></canvas>
+      `;
+      container.appendChild(card);
+    } else {
+      card.querySelector(".chart-window-label").textContent = `Window: ${windowMinutes}m`;
+    }
+    drawHopCanvas(document.getElementById(`canvas-hop-${hopNum}`), seriesData, activeTarget);
+  });
 }
+const refreshCharts = coalesce(refreshChartsNow);
 
 // --- Render Terminal / NOC View ---
 function buildAnsiSparkline(seriesData, targetObj) {
@@ -588,11 +622,11 @@ function buildAnsiSparkline(seriesData, targetObj) {
     .join("");
 }
 
-async function refreshTerminalView() {
+async function refreshTerminalViewNow() {
   if (currentView !== "terminal") return;
   document.getElementById("terminalClock").textContent = new Date().toLocaleTimeString([], { hour12: false });
 
-  const res = await fetch("/api/states");
+  const res = await apiFetch("/api/states");
   if (!res.ok) return;
   let rows = await res.json();
 
@@ -613,7 +647,8 @@ async function refreshTerminalView() {
   const histories = {};
   await Promise.all(
     targetIds.map(async (tid) => {
-      const hRes = await fetch(`/api/targets/${tid}/history?window_minutes=${windowMinutes}`);
+      // Sparklines are only ~24 chars wide, so ask the server for a pre-bucketed, small series
+      const hRes = await apiFetch(`/api/targets/${tid}/history?window_minutes=${windowMinutes}&max_points=96`);
       if (hRes.ok) {
         const hJson = await hRes.json();
         histories[tid] = hJson.hops || {};
@@ -676,29 +711,74 @@ async function refreshTerminalView() {
   });
 }
 
+const refreshTerminalView = coalesce(refreshTerminalViewNow);
+
 document.getElementById("terminalAllTargets").addEventListener("change", refreshTerminalView);
 
 // --- Live WebSocket Updates ---
+let liveSocket = null;
+let lastSocketMsgAt = 0;
+const SOCKET_STALE_MS = 30000; // server heartbeats every 10s; 30s of silence = dead socket
+
+function refreshCurrentView() {
+  if (currentView === "terminal") {
+    refreshTerminalView();
+  } else {
+    refreshSummary();
+    if (currentView === "split") refreshCharts();
+  }
+}
+
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+  liveSocket = ws;
+  lastSocketMsgAt = Date.now();
 
-  ws.onmessage = async (event) => {
+  ws.onopen = () => {
+    // Catch up on anything missed while disconnected
+    refreshCurrentView();
+  };
+
+  ws.onmessage = (event) => {
+    lastSocketMsgAt = Date.now();
     const msg = JSON.parse(event.data);
     if (msg.type === "sweep") {
       if (currentView === "terminal") {
         refreshTerminalView();
-      } else if (msg.target_id === activeTargetId) {
+      } else if (currentView === "compact" || msg.target_id === activeTargetId) {
         refreshSummary();
         if (currentView === "split") refreshCharts();
       }
     }
   };
 
+  ws.onerror = () => ws.close();
+
   ws.onclose = () => {
-    setTimeout(connectWebSocket, 2000);
+    if (liveSocket === ws) {
+      liveSocket = null;
+      setTimeout(connectWebSocket, 2000);
+    }
   };
 }
+
+// Watchdog: a socket can die silently (laptop sleep, network change, proxy timeout) without
+// ever firing onclose. If we haven't heard anything in a while, force a reconnect.
+setInterval(() => {
+  if (liveSocket && Date.now() - lastSocketMsgAt > SOCKET_STALE_MS) {
+    console.warn("Live socket went quiet; reconnecting");
+    const dead = liveSocket;
+    liveSocket = null;
+    dead.close();
+    connectWebSocket();
+  }
+}, 5000);
+
+// Browsers throttle background tabs heavily; refresh right away when the tab comes back.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshCurrentView();
+});
 
 setInterval(() => {
   if (currentView === "split") refreshCharts();
