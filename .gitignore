@@ -6,3 +6,6 @@ __MACOSX/
 __pycache__/
 *.pyc
 
+
+# Local secrets/config
+.env

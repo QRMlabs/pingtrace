@@ -1,32 +1,39 @@
+# All settings below can be overridden with a .env file next to this compose file
+# (copy .env.example to .env and edit). Defaults match the original hardcoded values.
 services:
   db:
     image: timescale/timescaledb:latest-pg16
-    container_name: pingtrace-db
+    container_name: ${COMPOSE_PROJECT_NAME:-pingtrace}-db
     restart: unless-stopped
     environment:
-      POSTGRES_USER: pingtrace
-      POSTGRES_PASSWORD: pingtrace_secret_password
-      POSTGRES_DB: pingtrace
+      POSTGRES_USER: ${POSTGRES_USER:-pingtrace}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pingtrace_secret_password}
+      POSTGRES_DB: ${POSTGRES_DB:-pingtrace}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pingtrace -d pingtrace"]
+      # $$ escapes so the variables are expanded inside the container, not by compose
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   app:
     build: .
-    container_name: pingtrace-app
+    container_name: ${COMPOSE_PROJECT_NAME:-pingtrace}-app
     restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      # Bind address + port for the web UI. Use PINGTRACE_BIND=127.0.0.1 to keep it local-only.
+      - "${PINGTRACE_BIND:-0.0.0.0}:${PINGTRACE_PORT:-8080}:8080"
     environment:
-      DATABASE_URL: postgresql://pingtrace:pingtrace_secret_password@db:5432/pingtrace
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pingtrace}:${POSTGRES_PASSWORD:-pingtrace_secret_password}@db:5432/${POSTGRES_DB:-pingtrace}
+      PINGTRACE_MAX_HOPS: ${PINGTRACE_MAX_HOPS:-30}
+      PINGTRACE_MTR_TIMEOUT: ${PINGTRACE_MTR_TIMEOUT:-10}
+      PINGTRACE_DB_POOL_SIZE: ${PINGTRACE_DB_POOL_SIZE:-10}
     cap_add:
       - NET_RAW
     sysctls:
@@ -38,4 +45,3 @@ services:
 
 volumes:
   pgdata:
-
