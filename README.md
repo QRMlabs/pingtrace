@@ -1,0 +1,102 @@
+# Hello There
+Hi!
+
+## Why did I make Robots build this?
+Oof, let's find out.
+
+### Background
+Here's something that annoyed me in the early 2000's: 
+Pete Ness wrote this AMAZING windows program called Pingplotter (Nessoft). 
+I used it daily. I loved it. I **needed** it. 
+But I wasnt "really" a windows user. I remember using wine and VMs to run it on non-microsoft platforms. 
+
+OH JOY one year (2016) when Pingman Tools released a version for MacOS. and it was ... meh. 
+
+Cool features got added over time. Stability improved. But I sat there REALLY waiting for a macOS version that was better, or even better yet - a *nix version. 
+
+There was always mtr and a host of other tools, but PingPlotter "presented well" above my station at the time in reports of performance and monitoring, and as evidence. It was low-overhead, had a GUI interface, and others could manipulate it if needed. 
+
+I tried other things (such as ghostping on a multi-access vm, etc) but everyone else always "found it too hard" and asked for PingPlotter. 
+
+I'd move on to different things and left the need for having PingPlotter behind when I did. 
+
+### Timewarp
+The other day (10nov2026) another engineer friend of mine sent a screenshot of a Powershell script he had written to quickly monitor the down/up status of firewall clusters he'd orchestrated updates for. It looked a little like what you see in the Console View of this program. Simple red/green marks in the status and some basic information on status/timing. simple, fast, and an AI wrote it for them in a snap. 
+
+Immediately I thought "didn't I see AI just rewrite a video game? I bet I could get AI to build a containerized platform-independent web-based app that does the things PingPlotter used to do, focusing on the things I really liked about it."
+
+So I opened up Gemini (because maybe I had too much whiskey? idk) and in under an hour or so I had....something that did things. Huh. Could I be among those elite among the masses capable of pushing some AI-slop vibe-coded mess to github, taunting others out there with the prospect of trying to take this pile of putrid, cursed characters and arrange them into something that actually works? This is my attempt to find out. 
+
+### Are you my Guinea Pig?
+I hope so. Please enjoy the pain and suffering you're wilfully accepting in trying to do anything with this code. It was lovingly constructed specifically for this purpose.
+
+## What the hell did I tell them to do?
+
+### My initial design constraints. 
+#### TL;DR: 
+- Python
+- mtr
+- PostGreSQL
+- js
+
+#### because i type stories idk
+I don't know how to program. Well, i mean I did a bunch of c++ back in the 1900s. I don't want to go there again right now. I'd taken a couple stabs at learning Python for Network Engineers (shout out to Kirk Byers' free classes! loved 'em!) so when it came to gluing things together, in a way that was something my brain was (recently) somewhat used to, Python sounded like a great place to start.
+
+Describing this initially to Gemini, it said "hey, btw, this thing called 'mtr' can really be your "engine" and it's been around a while, which means it's something you won't have to build out of Python raw calls or something else. Maybe less re-inventing the wheel sounds attractive to you?" and I was like "ok." Besides, maybe this opens up a pathway for remote "workers" to send data to a reporting node in the future. who knows. Wanna build that out for me?
+
+The next thing it asked was about how to store the data. I like postgresql. Why? because a long time ago roliver told me it was better than mysql, mariadb and a bunch of other stuff, and the design philosophy around it was better, and ... shoot a bunch of other reasons I forgot. Maybe I had too much whiskey that evening as well because I don't remember all the reasons.. But anyway roliver is a great dude and I trust him and Gemini was all "good choice" so we sent it.
+
+I told Gemini that first and foremost, what we're building needs to default to a "dark mode" motif because, well, i'm not a psychopath, and even if I am you can't prove it. But also maybe css-based themese would be nice in the odd case that a psychopath does find this utility useful some day and would like a non-dark-mode motif. I told Gemini that everything after those constraints was frosting on the cake. Because I like cake. 
+
+I wanted something like the per-line per-hop "small stat graphs" with range markers like the Nessus software used, but also that I wanted a couple different "switchable" views. A selectable-target "summary" view that showed the target but broke out the hops, another view that kinda showed all targets with a hierarchy of hop-based times, and another that was almost "purely CLI" because eventually I want to have a component that just runs as a CLI frontend. So I can leave it open in a terminal on my 2nd montior. Because that's just the way I am. I fed it some screenshots from Google Image search and a screenshot of my engineer friend's program running, and Gemini was all "hold my beer." 
+
+It put something working (testing in the CLI with mtr parsed-output) in my terminal pretty quickly. Noice. Next step was getting that data into the database - which worked pretty quickly. After that it was leveraging the GUI in a basic one-page form to orchestrate targets and visualize reporting. T
+
+### Issues encountered prior to the first release and some notes
+#### sampling time and graphing time
+The very first thing I had an issue with was that I wanted sub-second polling options. Not like "pingflood tool" level but .5s (at least for now). MTR could do that, but the graph wasn't updating. We tweaked lots of things, including MTR and it putting data into the db, and finally we have something close to real-time at the .5s polling rate. Right now anything less than that with a ton of hops takes "longer than .5s to complete, store, and iterate on" so the visualizer graphs kinda don't show the data right away, but that's something we can fix later. 1s seems nice. 5s and later are EXACTLY what I wanted to be able to point this tool at a group of targets and see if there is loss over an hour or five. 
+
+#### all hops weren't being traced
+This seems to happen on my mac using podman, but not under linux/docker. so it's probably one of those things that when I ask someone else about all they can say is "well there's your problem - macs suck." so. I guess that's that, eh?  Seriously I did end up changing how mtr polls and made some permissions changes in the container to facilitate it, but I guess there are real limitations depending on the platform you deploy on, so be aware of that, or help me fix it some time. :) In any case, I have noticed that sometimes it works alright on the mac, sometimes it does not. I don't see that under linux. neat. 
+
+### Known Issues
+#### the thing above where all hops might not get metrics graphed
+as above.
+
+#### I really didn't specify any control over the mechanics of the containers.
+There's no control over:
+- db user
+- db credentials
+- db name
+- what port it listens on
+- a ton of other stuff
+
+#### right now it's stopping after a while.
+how long? not sure. I have kids and they distract me a lot. All I know is that if I start it in a browser it works for a while, maybe as much as a half hour. if I go parent for a while and come back, the browser is still open, responsive, and has the hosts/traces on it, but is not displaying live data. Adding a target doesn't change it, it seems "stuck" somehow. if I restart the containers, it works fine. IDK what is up here and it's on my list.
+
+### Things I want to do
+#### Sessions
+Right now this is great for ad-hoc, becaus I can build it, use it, and destory it when I'm done. Mission accomplished. But what if I put this on an internal server and my friend Bob wants to monitor the yahoo stocks page? well if he adds it, I see it also. I might not want to. Seems like this is a good case for sessionizing things.
+
+#### Authentication
+OK I don't really want to do this at all, but SOMEONE is going to put this somewhere it really shouldn't be and then someone else is gonna pop something... and it also seems like a good way to use session-based iterations of it. It also serves as a form of "control" so that Bob doesn't tell 500 of my other friends to "go check out this server" and then if 500 people add 2 targets my poor engine container is pinging over 1000 hosts or worse. So, yeah, as much as I hate the idea of tackling authentication in a meaningful and best-practice way, it seems like we need a control point and way to separate user spaces. 
+
+#### fix the line display spacing
+It's not uniform/compact and I kinda want it to be.
+
+#### somehow plan and implement the CLI front end
+because that's what got my brain re-interested in doing this. Do I want it to interface with an already running instance? do I want it rolled into a portable bundle of something? idk yet. input?
+
+#### SECURRRRRRITY
+since we're using nginx, is there a way I can roll a TLS cert so we can use https://hostname-port-whatever to get to the front end, having nginx present the secure side? IDK maybe there's a module for that I can just use that already exists. Seems useful. Most browsers hate http:// links now because people at large are inherently prone to not knowing what they're doing so instead of teaching, the IETF and Google are bent on TLS for everything by default, and if you don't things don't work. and OH you have a cert that's 30 days old? FOR SHAME. anyway maybe making the frontend compliant with this BS is a good idea for when the internet gets even more dumb.
+
+## how to use this mess (DRAFT - not yet complete)
+
+### clone
+clone the repo
+
+### build
+docker compose up -d
+
+### use
+use your browser! http://127.0.0.1:8080 if you're running it locally on a docker. If you put this somewhere else, edit the URL to suit your needs.
