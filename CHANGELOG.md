@@ -12,6 +12,18 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-15 00:02:08 -0500: README to-dos: Postgres host port, kill switch
+
+- **Branch:** `20261115-readme-todos`
+- **Commit:** `fb17239`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Docs
+- README "Things I want to do": a configurable Postgres host port in `.env` (e.g. `5433:5432` to avoid clashing with another Postgres container). The note suggests making the mapping optional and binding it to `127.0.0.1` by default.
+- README "Things I want to do": a kill switch to pause all polling. Clicking the logo dot toggles it. When stopped, the dot turns red with a "not polling" label in a Minecraft-style font; when running, the dot pulses. It must stop the backend workers too, not just the UI.
+
+---
+
 ## 2026-11-14 23:34:34 -0500: Overview view, update countdown, real polling intervals
 
 - **Branch:** `20261114-ui-improvements`
