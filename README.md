@@ -87,6 +87,23 @@ because that's what got my brain re-interested in doing this. Do I want it to in
 #### SECURRRRRRITY
 since we're using nginx, is there a way I can roll a TLS cert so we can use https://hostname-port-whatever to get to the front end, having nginx present the secure side? IDK maybe there's a module for that I can just use that already exists. Seems useful. Most browsers hate http:// links now because people at large are inherently prone to not knowing what they're doing so instead of teaching, the IETF and Google are bent on TLS for everything by default, and if you don't things don't work. and OH you have a cert that's 30 days old? FOR SHAME. anyway maybe making the frontend compliant with this BS is a good idea for when the internet gets even more dumb.
 
+#### configurable Postgres host port in .env
+In my environment I needed to publish the database on a different host port to avoid clashing with another Postgres container on the same host:
+```yaml
+    ports:
+      - "5433:5432"
+```
+That should be settable in `.env` like the web port is, e.g. `POSTGRES_HOST_PORT=5433`.
+
+Note: the stock `compose.yml` doesn't publish the database port at all, since the app reaches the DB over the internal compose network. So the clash only shows up when you add a mapping, e.g. to connect to the DB from the host. Ideally the port mapping is optional and off by default, and when it's on, both the host port and bind address come from `.env` (`127.0.0.1` by default, so the DB isn't exposed to the network by accident).
+
+#### kill switch (pause all polling)
+A way to stop all pinging/tracing from the top bar without deleting targets or stopping containers.
+- Clicking the circled-dot "logo dot" next to PINGTRACE toggles it.
+- When polling is **stopped**: the dot turns bright red, and "not polling" shows just next to the PINGTRACE name in a Minecraft-style pixel font.
+- When polling is **running**: the blue dot slowly "undulates" between a darker and lighter shade of its current default color, to show it's active.
+- Needs a backend side too: the pause has to actually stop the `mtr` workers, not just the UI. It should survive a page reload, and probably a container restart.
+
 ## how to use this mess (DRAFT - not yet complete)
 
 ### clone
