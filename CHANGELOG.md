@@ -12,6 +12,21 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-15 00:13:09 -0500: README: running behind nginx
+
+- **Branch:** `20261115-readme-todos`
+- **Commit:** `3a9b5bf`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Docs
+- New README section, "running it behind nginx (or another reverse proxy)". Live updates use a WebSocket at `/ws/live`, and reverse proxies that don't pass WebSockets through leave the page stuck on `time to update: ◴ reconnecting`. The section covers:
+  - The nginx `location /ws/` block, with what each line does.
+  - The Docker catch: `127.0.0.1` inside an nginx container is the container itself.
+  - Checking the config and reloading nginx.
+  - A `curl` test to tell a proxy problem from an app problem.
+
+---
+
 ## 2026-11-15 00:02:08 -0500: README to-dos: Postgres host port, kill switch
 
 - **Branch:** `20261115-readme-todos`
