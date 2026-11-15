@@ -12,6 +12,42 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-14 23:34:34 -0500: Overview view, update countdown, real polling intervals
+
+- **Branch:** `20261114-ui-improvements`
+- **Commit:** `459fd47`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Added
+- **Overview** view, just left of Selectable: one large graph per target, destination hop only, with no hop tables. Click a graph to open that target in Selectable. The history API gets a `dest_only` option for it.
+- **"time to update" indicator**, shown after the "show all" checkbox in NOC View and in a thin bar above the table header in the other views.
+  - It follows the target selected in the dropdown, and names that target in views that show several.
+  - At 1s or faster it shows a spinning `◴ ◷ ◶ ◵`.
+  - Above 1s it counts down once per second, holding at `1s` if an update is a few milliseconds late.
+- **Draggable divider** between the hop table and the graphs in Selectable. Your size is remembered; double-click resets it.
+- **Auto-scale graphs** checkbox (Selectable and Overview) that sizes the graphs so they all fit without scrolling. Your choice is remembered.
+- `docs/hop-identity.md`: write-up of the path-shift problem below and the fixes considered. Also a new README known-issue entry.
+
+### Changed
+- Views renamed: Split View → **Selectable**, Row View → **Trace View**, Terminal / NOC → **NOC View**.
+- Graph selections are now remembered per target. The first time you view a target, only its destination is selected.
+- Graphs only move when their target delivers new data. Each graph's time axis ends at the moment its data arrived, so redraws (resize, theme, divider drag) don't shift it. The 2-second redraw timer is removed. In Overview, each graph refreshes on its own target's schedule.
+- NOC View: IPs use the normal text color and target names the accent color. Only Status is green or red, and Time and Since are plain. The font is 13px to match the other views.
+- `mtr` is now started at a fixed rate (one run every interval) instead of "run, then sleep for the interval".
+
+### Fixed
+- **Polling intervals weren't real.** With one round of probes per run (`-c 1`), every `mtr` run waited its default 5-second grace time for late replies, so every target actually updated about every 5.2s whatever its interval. The grace time (`-G`) now scales to the interval (interval − 0.3s, between 0.2s and 5s). Measured gaps between updates: 0.45–0.55s at 0.5s, 0.95–1.05s at 1s, 1.96–2.03s at 2s, 4.96–5.05s at 5s. Trade-off: a reply slower than the grace time now counts as a drop for that sample.
+- Graphs drew wider than their cards, by the card padding.
+
+### Known issue (documented, not fixed)
+- When a path gains or loses a hop partway along, graph selections and data series follow the hop's position instead of the router. Graphs can briefly show a neighboring router's data. See `docs/hop-identity.md`.
+
+### Notes
+- Backend changes only take effect after restarting the app container (`docker restart pingtrace-app`). Only the frontend is picked up from the mounted code without a restart.
+- Polling cost, measured on one 15-hop target: about 3 probes/s at 5s and 32 probes/s at 0.5s, roughly 3 KB/s of ICMP traffic at 0.5s. The rate drops back immediately when the interval is raised; the old polling loop and its `mtr` are stopped within about a second. Active targets are polled continuously while the containers run, whether or not a browser is open.
+
+---
+
 ## 2026-11-14 16:08:39 -0500: Uniform, compact row spacing; `.env` docs
 
 - **Branch:** `20261114-ui-and-longevity`
