@@ -198,11 +198,14 @@ async def get_all_states():
 
 
 @app.get("/api/targets/{target_id}/history")
-async def get_target_history(target_id: int, window_minutes: int = 15, max_points: int | None = None):
+async def get_target_history(
+    target_id: int, window_minutes: int = 15, max_points: int | None = None, dest_only: bool = False
+):
     """Returns time-series samples grouped by hop for stacked charts / sparklines.
 
     max_points caps the number of buckets per hop (e.g. the terminal sparklines only need ~100),
     which keeps the payload and query cost small regardless of how much data is in the window.
+    dest_only limits the result to the destination (last) hop, used by the Overview graphs.
     """
     p = await db.init_pool()
     # Dynamically bucket data if viewing > 60 minutes so charts stay snappy
@@ -220,12 +223,16 @@ async def get_target_history(target_id: int, window_minutes: int = 15, max_point
         FROM ping_samples
         WHERE target_id = $2
           AND time >= NOW() - ($3 || ' minutes')::interval
+          AND (NOT $4::boolean OR hop_number = (
+              SELECT MAX(hop_number) FROM hop_states WHERE target_id = $2
+          ))
         GROUP BY bucket, hop_number
         ORDER BY bucket ASC, hop_number ASC
         """,
         str(bucket_sec),
         target_id,
         str(window_minutes),
+        dest_only,
     )
 
     by_hop: dict[int, dict] = {}

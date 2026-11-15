@@ -71,8 +71,8 @@ There's no control over:
 - what port it listens on
 - a ton of other stuff
 
-#### right now it's stopping after a while.
-how long? not sure. I have kids and they distract me a lot. All I know is that if I start it in a browser it works for a while, maybe as much as a half hour. if I go parent for a while and come back, the browser is still open, responsive, and has the hosts/traces on it, but is not displaying live data. Adding a target doesn't change it, it seems "stuck" somehow. if I restart the containers, it works fine. IDK what is up here and it's on my list.
+#### graphs can show the wrong router when the path changes
+Hops are tracked by their position in the path (hop 1, hop 2, ...). If a router gets added or removed partway along the route, everything after it shifts by one. Your checked graphs then follow the position instead of the router, so a graph can briefly pick up a neighboring router's data (e.g. the destination graph shows the hop before it). It fixes itself when the path settles, but those points stay in the history. Details and the planned fix: [docs/hop-identity.md](docs/hop-identity.md).
 
 ### Things I want to do
 #### Sessions
@@ -80,9 +80,6 @@ Right now this is great for ad-hoc, because I can build it, use it, and destory 
 
 #### Authentication
 OK I don't really want to do this at all, but SOMEONE is going to put this somewhere it really shouldn't be and then someone else is gonna pop something... and it also seems like a good way to use session-based iterations of it. It also serves as a form of "control" so that Bob doesn't tell 500 of my other friends to "go check out this server" and then if 500 people add 2 targets my poor engine container is pinging over 1000 hosts or worse. So, yeah, as much as I hate the idea of tackling authentication in a meaningful and best-practice way, it seems like we need a control point and way to separate user spaces. 
-
-#### fix the line display spacing
-It's not uniform/compact and I kinda want it to be.
 
 #### somehow plan and implement the CLI front end
 because that's what got my brain re-interested in doing this. Do I want it to interface with an already running instance? do I want it rolled into a portable bundle of something? idk yet. input?

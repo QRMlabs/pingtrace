@@ -2,9 +2,25 @@ let targets = [];
 let activeTargetId = null;
 let currentView = "split";
 let windowMinutes = 15;
-let selectedHops = new Set();
-let chartInstances = {};
+// Graph selections per target: targetId -> Set of hop numbers. A target that isn't in the
+// map has never been viewed, so it gets the default (destination hop only) on first view.
+const hopSelections = new Map();
 let serverClockOffsetSec = 0; // browser clock minus server clock
+const lastSweepAt = new Map(); // targetId -> Date.now() when its last live sweep arrived
+
+const $ = (id) => document.getElementById(id);
+const CHARTS_HEIGHT_KEY = "pingtrace-charts-height";
+const AUTO_SCALE_KEY = "pingtrace-autoscale";
+const DEFAULT_CHART_HEIGHT = 160;
+
+function selectedHopsFor(targetId) {
+  if (!hopSelections.has(targetId)) hopSelections.set(targetId, new Set());
+  return hopSelections.get(targetId);
+}
+
+function targetLabel(t) {
+  return t.alias ? `${t.alias} (${t.host})` : t.host;
+}
 
 // --- Request helpers ---
 // Every fetch gets a timeout so a hung request can never wedge a refresh loop forever.
@@ -51,36 +67,38 @@ themeSelect.addEventListener("change", () => {
   const theme = themeSelect.value;
   document.documentElement.setAttribute("data-theme", theme);
   localStorage.setItem("pingtrace-theme", theme);
-  refreshCharts();
+  redrawCharts();
 });
 
 // --- View Switcher ---
-document.querySelectorAll("#viewSwitcher button").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("#viewSwitcher button").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    currentView = btn.dataset.view;
-
-    const stdWs = document.getElementById("standardWorkspace");
-    const termWs = document.getElementById("terminalWorkspace");
-    const chartsPanel = document.getElementById("chartsPanel");
-
-    if (currentView === "terminal") {
-      stdWs.classList.add("hidden");
-      termWs.classList.remove("hidden");
-      refreshTerminalView();
-    } else {
-      termWs.classList.add("hidden");
-      stdWs.classList.remove("hidden");
-      if (currentView === "compact") {
-        chartsPanel.classList.add("hidden");
-        refreshSummary();
-      } else {
-        chartsPanel.classList.remove("hidden");
-        refreshCharts();
-      }
-    }
+// Views: "overview" (graphs only), "split" (Selectable), "compact" (Trace View), "terminal" (NOC View)
+function setView(view) {
+  currentView = view;
+  document.querySelectorAll("#viewSwitcher button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.view === view);
   });
+
+  const isTerminal = view === "terminal";
+  $("standardWorkspace").classList.toggle("hidden", isTerminal);
+  $("terminalWorkspace").classList.toggle("hidden", !isTerminal);
+
+  $("tablePanel").classList.toggle("hidden", view === "overview");
+  $("panelResizer").classList.toggle("hidden", view !== "split");
+  $("chartsPanel").classList.toggle("hidden", view === "compact");
+  $("chartsPanel").classList.toggle("fill", view === "overview");
+  $("autoScaleLabel").classList.toggle("hidden", !(view === "split" || view === "overview"));
+
+  // The draggable split height only applies to Selectable; Overview fills the workspace
+  const savedHeight = localStorage.getItem(CHARTS_HEIGHT_KEY);
+  $("chartsPanel").style.height = view === "split" && savedHeight ? `${savedHeight}px` : "";
+
+  // Overview and Selectable show different sets of graphs; start clean on every switch
+  $("chartsContainer").innerHTML = "";
+  refreshCurrentView();
+}
+
+document.querySelectorAll("#viewSwitcher button").forEach((btn) => {
+  btn.addEventListener("click", () => setView(btn.dataset.view));
 });
 
 // --- Target Management ---
@@ -106,9 +124,8 @@ async function loadTargets() {
     if (activeObj) {
       document.getElementById("intervalSelect").value = String(activeObj.interval_sec);
     }
-    await refreshSummary();
-    await refreshCharts();
   }
+  refreshCurrentView();
 }
 
 document.getElementById("targetSelect").addEventListener("change", async (e) => {
@@ -117,9 +134,7 @@ document.getElementById("targetSelect").addEventListener("change", async (e) => 
   if (activeObj) {
     document.getElementById("intervalSelect").value = String(activeObj.interval_sec);
   }
-  selectedHops.clear();
-  await refreshSummary();
-  await refreshCharts();
+  refreshCurrentView();
 });
 
 document.getElementById("intervalSelect").addEventListener("change", async (e) => {
@@ -139,12 +154,8 @@ document.getElementById("intervalSelect").addEventListener("change", async (e) =
 
 document.getElementById("windowSelect").addEventListener("change", async (e) => {
   windowMinutes = Number(e.target.value);
-  if (currentView === "terminal") {
-    await refreshTerminalView();
-  } else {
-    await refreshSummary();
-    await refreshCharts();
-  }
+  overviewCache.clear();
+  refreshCurrentView();
 });
 
 document.getElementById("addTargetBtn").addEventListener("click", async () => {
@@ -163,7 +174,6 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
     document.getElementById("newHostInput").value = "";
     document.getElementById("newAliasInput").value = "";
     activeTargetId = created.id;
-    selectedHops.clear();
     await loadTargets();
   }
 });
@@ -171,8 +181,9 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
 document.getElementById("deleteTargetBtn").addEventListener("click", async () => {
   if (!activeTargetId) return;
   await apiFetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
+  hopSelections.delete(activeTargetId);
+  lastSweepAt.delete(activeTargetId);
   activeTargetId = null;
-  selectedHops.clear();
   await loadTargets();
 });
 
@@ -215,7 +226,7 @@ function buildMiniGraphHTML(hop, target) {
 let collapsedTargets = new Set();
 
 function renderHopRowHTML(h, targetObj, treePrefix = "") {
-  const isSelected = selectedHops.has(h.hop_number);
+  const isSelected = hopSelections.get(targetObj.id)?.has(h.hop_number) ?? false;
   const fmt = (v) => (v != null ? `${v.toFixed(1)} ms` : "—");
   const statusClass = h.status === "UP" ? "status-up" : "status-down";
   const hopCol = treePrefix
@@ -265,7 +276,7 @@ async function refreshSummaryNow() {
       const destHop = hops.length > 0 ? hops.at(-1) : null;
       const isCollapsed = collapsedTargets.has(t.id);
       const caret = isCollapsed ? "▸" : "▾";
-      const label = t.alias ? `${t.alias} (${t.host})` : t.host;
+      const label = targetLabel(t);
       const fmt = (v) => (v != null ? `${v.toFixed(1)} ms` : "—");
       const status = destHop ? destHop.status : "WAIT";
       const statusClass = status === "UP" ? "status-up" : "status-down";
@@ -308,10 +319,9 @@ async function refreshSummaryNow() {
           tr.addEventListener("click", () => {
             activeTargetId = t.id;
             document.getElementById("targetSelect").value = t.id;
-            selectedHops.clear();
-            selectedHops.add(h.hop_number);
-            // Switch to Split View to inspect this hop graph
-            document.querySelector('#viewSwitcher button[data-view="split"]').click();
+            hopSelections.set(t.id, new Set([h.hop_number]));
+            // Jump to Selectable to inspect this hop's graph
+            setView("split");
           });
           tbody.appendChild(tr);
         });
@@ -320,19 +330,26 @@ async function refreshSummaryNow() {
     return;
   }
 
-  // Standard Split View: Single active target table with multi-select checkboxes
-  const res = await apiFetch(`/api/targets/${activeTargetId}/summary?window_minutes=${windowMinutes}`);
+  if (currentView !== "split") return;
+
+  // Selectable view: single active target table with multi-select checkboxes
+  const targetId = activeTargetId;
+  const res = await apiFetch(`/api/targets/${targetId}/summary?window_minutes=${windowMinutes}`);
   if (!res.ok) return;
   const data = await res.json();
 
-  if (selectedHops.size === 0 && data.hops.length > 0) {
-    selectedHops.add(data.hops.at(-1).hop_number);
+  // First time this target is viewed: graph only the destination hop
+  if (!hopSelections.has(targetId) && data.hops.length > 0) {
+    hopSelections.set(targetId, new Set([data.hops.at(-1).hop_number]));
+    refreshCharts();
   }
+  const selectedHops = selectedHopsFor(targetId);
 
   tbody.innerHTML = "";
   data.hops.forEach((h) => {
     const isSelected = selectedHops.has(h.hop_number);
     const tr = document.createElement("tr");
+    tr.dataset.hop = h.hop_number;
     if (isSelected) tr.classList.add("selected");
     tr.innerHTML = renderHopRowHTML(h, data.target, "");
 
@@ -357,9 +374,10 @@ async function refreshSummaryNow() {
 const refreshSummary = coalesce(refreshSummaryNow);
 
 document.getElementById("selectAllHops").addEventListener("change", (e) => {
-  const checkboxes = document.querySelectorAll("#hopTableBody input[type='checkbox']");
+  if (!activeTargetId || currentView !== "split") return;
+  const selectedHops = selectedHopsFor(activeTargetId);
   if (e.target.checked) {
-    checkboxes.forEach((_, idx) => selectedHops.add(idx + 1));
+    document.querySelectorAll("#hopTableBody tr[data-hop]").forEach((tr) => selectedHops.add(Number(tr.dataset.hop)));
   } else {
     selectedHops.clear();
   }
@@ -367,7 +385,7 @@ document.getElementById("selectAllHops").addEventListener("change", (e) => {
   refreshCharts();
 });
 
-// --- Render Stacked Canvas Charts (Split View) ---
+// --- Render Stacked Canvas Charts (Overview & Selectable) ---
 
 function getTickStepSeconds(winMinutes) {
   if (winMinutes <= 5) return 30;        // Every 30s (12:36:00, 12:36:30)
@@ -377,10 +395,14 @@ function getTickStepSeconds(winMinutes) {
   return 14400;                          // Every 4h  (08:00, 12:00)
 }
 
-function drawHopCanvas(canvas, seriesData, target) {
+// asOf: server-clock time (epoch seconds) the data was fetched. The X-axis ends there, so a
+// graph only moves when new data arrives, never on redraws (resize, theme change, etc.).
+function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT, asOf = null) {
   const dpr = window.devicePixelRatio || 1;
-  const width = canvas.parentElement.clientWidth || 800;
-  const height = 160;
+  // Fit the card's content box (clientWidth includes padding)
+  const parentStyle = getComputedStyle(canvas.parentElement);
+  const width =
+    canvas.parentElement.clientWidth - parseFloat(parentStyle.paddingLeft) - parseFloat(parentStyle.paddingRight) || 800;
   canvas.width = width * dpr;
   canvas.height = height * dpr;
   canvas.style.width = width + "px";
@@ -408,8 +430,8 @@ function drawHopCanvas(canvas, seriesData, target) {
   const validRtts = rtts.filter((v) => v !== null);
   const maxRtt = Math.max(validRtts.length ? Math.max(...validRtts) * 1.2 : 50, (target?.warn_ms || 100) * 1.2, 10);
 
-  // Sliding real-time X-axis locked to [now - window, now]
-  const nowSec = Date.now() / 1000 - serverClockOffsetSec;
+  // X-axis covers [asOf - window, asOf]
+  const nowSec = asOf ?? Date.now() / 1000 - serverClockOffsetSec;
   const windowSec = windowMinutes * 60;
   const startSec = nowSec - windowSec;
 
@@ -525,55 +547,240 @@ function drawHopCanvas(canvas, seriesData, target) {
   ctx.restore();
 }
 
+// Canvas height for each graph. With auto-scale on, divide the panel's height evenly so
+// every graph fits without scrolling; otherwise use the fixed default.
+function chartCanvasHeight(cards) {
+  if (!$("autoScaleCharts").checked || cards.length === 0) return DEFAULT_CHART_HEIGHT;
+  const panel = $("chartsPanel");
+  const cs = getComputedStyle(panel);
+  const available = panel.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 2;
+  const gap = parseFloat(getComputedStyle($("chartsContainer")).rowGap) || 0;
+  // Card chrome = everything in a card except the canvas (header, padding, border)
+  const sample = cards[0];
+  const canvas = sample.querySelector("canvas");
+  const chrome = canvas.offsetHeight ? sample.offsetHeight - canvas.offsetHeight : 44;
+  const perCard = (available - gap * (cards.length - 1)) / cards.length - chrome;
+  return Math.max(60, Math.floor(perCard));
+}
+
+// Redraw every graph from the data it already has (no fetch). Used after resizes,
+// divider drags, auto-scale toggles, and theme changes.
+function redrawCharts() {
+  const panel = $("chartsPanel");
+  if (panel.classList.contains("hidden") || panel.clientHeight === 0) return;
+  const cards = Array.from($("chartsContainer").children);
+  const height = chartCanvasHeight(cards);
+  cards.forEach((card) => {
+    const c = card._chart;
+    if (c) drawHopCanvas(card.querySelector("canvas"), c.series, c.target, height, c.asOf);
+  });
+}
+
+// Create/update/remove graph cards to match `items` ({key, title, series, target, asOf, onClick}),
+// reusing existing cards so the page doesn't flicker on every live update.
+function renderChartCards(items) {
+  const container = $("chartsContainer");
+  const keys = new Set(items.map((i) => i.key));
+  Array.from(container.children).forEach((el) => {
+    if (!keys.has(el.dataset.key)) el.remove();
+  });
+
+  items.forEach((item) => {
+    let card = container.querySelector(`[data-key="${item.key}"]`);
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "chart-card";
+      card.dataset.key = item.key;
+      card.innerHTML = `
+        <div class="chart-card-header">
+          <strong class="chart-title"></strong>
+          <span class="chart-window-label"></span>
+        </div>
+        <canvas></canvas>
+      `;
+      if (item.onClick) {
+        card.classList.add("clickable");
+        card.addEventListener("click", () => card._chart?.onClick?.());
+      }
+    }
+    card.querySelector(".chart-title").textContent = item.title;
+    card.querySelector(".chart-window-label").textContent = `Window: ${windowMinutes}m`;
+    card._chart = item;
+    container.appendChild(card); // (re)append keeps cards in the requested order
+  });
+
+  redrawCharts();
+}
+
+function noteServerTime(hist) {
+  if (hist && hist.server_time) serverClockOffsetSec = Date.now() / 1000 - hist.server_time;
+}
+
 async function refreshChartsNow() {
+  if (currentView === "overview") return refreshOverviewNow();
   if (currentView !== "split" || !activeTargetId) return;
-  const container = document.getElementById("chartsContainer");
-  const emptyMsg = document.getElementById("chartsEmptyMsg");
+  const emptyMsg = $("chartsEmptyMsg");
+  const targetId = activeTargetId;
+  const selectedHops = hopSelections.get(targetId) || new Set();
 
   if (selectedHops.size === 0) {
+    emptyMsg.textContent =
+      "Check one or more hops in the table above to display stacked time-series latency & packet-loss graphs.";
     emptyMsg.classList.remove("hidden");
-    container.innerHTML = "";
+    renderChartCards([]);
     return;
   }
   emptyMsg.classList.add("hidden");
 
-  const res = await apiFetch(`/api/targets/${activeTargetId}/history?window_minutes=${windowMinutes}`);
+  const res = await apiFetch(`/api/targets/${targetId}/history?window_minutes=${windowMinutes}`);
   if (!res.ok) return;
   const hist = await res.json();
-  if (hist.server_time) serverClockOffsetSec = Date.now() / 1000 - hist.server_time;
-  const activeTarget = targets.find((t) => t.id === activeTargetId);
+  // The view or target may have changed while we were waiting
+  if (currentView !== "split" || activeTargetId !== targetId) return;
+  noteServerTime(hist);
+  const target = targets.find((t) => t.id === targetId);
 
-  const sortedHops = Array.from(selectedHops).sort((a, b) => a - b);
-
-  Array.from(container.children).forEach((el) => {
-    const hopId = Number(el.dataset.hop);
-    if (!selectedHops.has(hopId)) el.remove();
-  });
-
-  sortedHops.forEach((hopNum) => {
-    const seriesData = hist.hops[hopNum];
-    if (!seriesData || seriesData.timestamps.length === 0) return;
-
-    let card = container.querySelector(`[data-hop="${hopNum}"]`);
-    if (!card) {
-      card = document.createElement("div");
-      card.className = "chart-card";
-      card.dataset.hop = hopNum;
-      card.innerHTML = `
-        <div class="chart-card-header">
-          <strong>Hop #${hopNum} — Latency (ms) &amp; Packet Loss (%)</strong>
-          <span class="chart-window-label">Window: ${windowMinutes}m</span>
-        </div>
-        <canvas id="canvas-hop-${hopNum}"></canvas>
-      `;
-      container.appendChild(card);
-    } else {
-      card.querySelector(".chart-window-label").textContent = `Window: ${windowMinutes}m`;
-    }
-    drawHopCanvas(document.getElementById(`canvas-hop-${hopNum}`), seriesData, activeTarget);
-  });
+  const items = Array.from(selectedHops)
+    .sort((a, b) => a - b)
+    .filter((hopNum) => hist.hops[hopNum] && hist.hops[hopNum].timestamps.length > 0)
+    .map((hopNum) => ({
+      key: `t${targetId}-h${hopNum}`,
+      title: `Hop #${hopNum} — Latency (ms) & Packet Loss (%)`,
+      series: hist.hops[hopNum],
+      target,
+      asOf: hist.server_time,
+    }));
+  renderChartCards(items);
 }
+
+// Overview: one large graph per target, destination hop only. Click a graph to open
+// that target in Selectable. Each target's graph is fetched (and moves) only when that
+// target delivers a new sweep, so every graph follows its own polling interval.
+const overviewCache = new Map(); // targetId -> { series, destHop, asOf }
+const overviewFetchers = new Map(); // targetId -> coalesced fetch function
+
+function overviewFetcher(targetId) {
+  if (!overviewFetchers.has(targetId)) {
+    overviewFetchers.set(
+      targetId,
+      coalesce(async function fetchOverviewTarget() {
+        const res = await apiFetch(
+          `/api/targets/${targetId}/history?window_minutes=${windowMinutes}&dest_only=true`
+        );
+        if (!res.ok) return;
+        const hist = await res.json();
+        noteServerTime(hist);
+        const hopNums = Object.keys(hist.hops).map(Number);
+        const destHop = hopNums.length ? Math.max(...hopNums) : null;
+        overviewCache.set(targetId, {
+          series: destHop != null ? hist.hops[destHop] : null,
+          destHop,
+          asOf: hist.server_time,
+        });
+        if (currentView === "overview") renderOverview();
+      })
+    );
+  }
+  return overviewFetchers.get(targetId);
+}
+
+function renderOverview() {
+  const emptySeries = { timestamps: [], rtt: [], pl: [] };
+  const items = targets.map((t) => {
+    const cached = overviewCache.get(t.id);
+    const hasData = cached && cached.destHop != null;
+    return {
+      key: `overview-t${t.id}`,
+      title: hasData
+        ? `◉ ${targetLabel(t)} — destination (hop ${cached.destHop})`
+        : `◉ ${targetLabel(t)} — waiting for data…`,
+      series: hasData ? cached.series : emptySeries,
+      target: t,
+      asOf: cached ? cached.asOf : null,
+      onClick: () => {
+        activeTargetId = t.id;
+        $("targetSelect").value = t.id;
+        $("intervalSelect").value = String(t.interval_sec);
+        setView("split");
+      },
+    };
+  });
+  renderChartCards(items);
+}
+
+async function refreshOverviewNow() {
+  if (currentView !== "overview") return;
+  const emptyMsg = $("chartsEmptyMsg");
+  if (targets.length === 0) {
+    emptyMsg.textContent = "No targets yet. Add an IP or domain above with + Trace.";
+    emptyMsg.classList.remove("hidden");
+    renderChartCards([]);
+    return;
+  }
+  emptyMsg.classList.add("hidden");
+  renderOverview(); // show what we have right away
+  await Promise.all(targets.map((t) => overviewFetcher(t.id)()));
+}
+
 const refreshCharts = coalesce(refreshChartsNow);
+
+// --- Auto-scale toggle (remembered across reloads) ---
+$("autoScaleCharts").checked = localStorage.getItem(AUTO_SCALE_KEY) === "1";
+$("autoScaleCharts").addEventListener("change", (e) => {
+  localStorage.setItem(AUTO_SCALE_KEY, e.target.checked ? "1" : "0");
+  redrawCharts();
+});
+
+// --- Draggable divider between hop table and graphs (Selectable) ---
+(function setupPanelResizer() {
+  const resizer = $("panelResizer");
+  const panel = $("chartsPanel");
+  const MIN_CHARTS = 120;
+  const MIN_TABLE = 100;
+
+  resizer.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    resizer.setPointerCapture(e.pointerId);
+    resizer.classList.add("dragging");
+    document.body.classList.add("resizing");
+    const wsRect = $("standardWorkspace").getBoundingClientRect();
+    const tableTop = $("tablePanel").getBoundingClientRect().top;
+
+    const onMove = (ev) => {
+      const maxCharts = wsRect.bottom - tableTop - MIN_TABLE;
+      const h = Math.min(maxCharts, Math.max(MIN_CHARTS, wsRect.bottom - ev.clientY));
+      panel.style.height = `${Math.round(h)}px`;
+    };
+    const onUp = () => {
+      resizer.classList.remove("dragging");
+      document.body.classList.remove("resizing");
+      resizer.removeEventListener("pointermove", onMove);
+      resizer.removeEventListener("pointerup", onUp);
+      resizer.removeEventListener("pointercancel", onUp);
+      localStorage.setItem(CHARTS_HEIGHT_KEY, parseInt(panel.style.height, 10));
+    };
+    resizer.addEventListener("pointermove", onMove);
+    resizer.addEventListener("pointerup", onUp);
+    resizer.addEventListener("pointercancel", onUp);
+  });
+
+  // Double-click: back to the default split
+  resizer.addEventListener("dblclick", () => {
+    localStorage.removeItem(CHARTS_HEIGHT_KEY);
+    panel.style.height = "";
+  });
+})();
+
+// Redraw graphs whenever the graph panel changes size (window resize, divider drag)
+let redrawQueued = false;
+new ResizeObserver(() => {
+  if (redrawQueued) return;
+  redrawQueued = true;
+  requestAnimationFrame(() => {
+    redrawQueued = false;
+    redrawCharts();
+  });
+}).observe($("chartsPanel"));
 
 // --- Render Terminal / NOC View ---
 function buildAnsiSparkline(seriesData, targetObj) {
@@ -670,7 +877,7 @@ async function refreshTerminalViewNow() {
     const hopHistMap = histories[tid] || {};
     const dest = hops.at(-1);
     const isUp = dest.status === "UP";
-    const color = isUp ? "#00ff41" : "#ff3333";
+    const statusColor = isUp ? "#00ff41" : "#ff3333";
     const timeStr = dest.last_rtt_ms != null ? `${Math.round(dest.last_rtt_ms)} ms` : "—";
     const sinceStr = new Date(dest.state_changed_at).toLocaleTimeString([], { hour12: false });
     const title = dest.target_alias ? `${dest.target_alias} (${dest.target_host})` : dest.target_host;
@@ -679,10 +886,10 @@ async function refreshTerminalViewNow() {
     // 1. Parent Target Row (Target / Last Hop summary first)
     const parentTr = document.createElement("tr");
     parentTr.innerHTML = `
-      <td style="color:${color}; font-weight:700">◉ ${title}</td>
-      <td style="color:${color}; font-weight:700">${dest.status}</td>
-      <td style="color:${color}; font-weight:700">${timeStr}</td>
-      <td style="color:${color}; font-weight:700">${sinceStr}</td>
+      <td style="color:var(--accent); font-weight:700">◉ ${title}</td>
+      <td style="color:${statusColor}; font-weight:700">${dest.status}</td>
+      <td>${timeStr}</td>
+      <td>${sinceStr}</td>
       <td style="letter-spacing:1px">${destSpark}</td>
       <td style="color:#555">[TARGET · ${windowMinutes}m]</td>
     `;
@@ -693,17 +900,17 @@ async function refreshTerminalViewNow() {
       const isLast = idx === hops.length - 1;
       const branch = isLast ? "└─" : "├─";
       const hUp = h.status === "UP";
-      const hColor = hUp ? "#00ff41" : "#ff3333";
+      const hStatusColor = hUp ? "#00ff41" : "#ff3333";
       const hTime = h.last_rtt_ms != null ? `${Math.round(h.last_rtt_ms)} ms` : "—";
       const hSince = new Date(h.state_changed_at).toLocaleTimeString([], { hour12: false });
       const hopSpark = buildAnsiSparkline(hopHistMap[h.hop_number], targetObj);
 
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td style="color:${hColor}; white-space:pre"><span style="color:#555">${branch}</span> ${h.ip_address}</td>
-        <td style="color:${hColor}">${h.status}</td>
-        <td style="color:${hColor}">${hTime}</td>
-        <td style="color:${hColor}">${hSince}</td>
+        <td style="white-space:pre"><span style="color:#555">${branch}</span> ${h.ip_address}</td>
+        <td style="color:${hStatusColor}">${h.status}</td>
+        <td>${hTime}</td>
+        <td>${hSince}</td>
         <td style="letter-spacing:1px">${hopSpark}</td>
         <td style="color:#666">Hop ${h.hop_number}${h.hostname ? " · " + h.hostname : ""}</td>
       `;
@@ -730,6 +937,8 @@ const SOCKET_STALE_MS = 30000; // server heartbeats every 10s; 30s of silence = 
 function refreshCurrentView() {
   if (currentView === "terminal") {
     refreshTerminalView();
+  } else if (currentView === "overview") {
+    refreshCharts();
   } else {
     refreshSummary();
     if (currentView === "split") refreshCharts();
@@ -751,8 +960,11 @@ function connectWebSocket() {
     lastSocketMsgAt = Date.now();
     const msg = JSON.parse(event.data);
     if (msg.type === "sweep") {
+      lastSweepAt.set(msg.target_id, Date.now());
       if (currentView === "terminal") {
         refreshTerminalView();
+      } else if (currentView === "overview") {
+        overviewFetcher(msg.target_id)();
       } else if (currentView === "compact" || msg.target_id === activeTargetId) {
         refreshSummary();
         if (currentView === "split") refreshCharts();
@@ -787,9 +999,47 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") refreshCurrentView();
 });
 
-setInterval(() => {
-  if (currentView === "split") refreshCharts();
-}, 2000);
+// --- "time to update" indicator ---
+// Follows the target selected in the dropdown (the one whose interval you set there).
+// Polling every 1s or faster: a spinning quarter-circle. Slower: a real-time countdown in
+// whole seconds to its next expected update (last sweep arrival + interval). If an update
+// lands a few ms late, the countdown holds at 1 rather than flashing the spinner.
+const SPINNER_FRAMES = ["◴", "◷", "◶", "◵"];
+let spinnerFrame = 0;
 
+function tickUpdateIndicator() {
+  spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
+  const spin = SPINNER_FRAMES[spinnerFrame];
+  const target = targets.find((t) => t.id === activeTargetId);
+
+  let text;
+  if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
+    text = `${spin} reconnecting`;
+  } else if (!target) {
+    text = "—";
+  } else {
+    const intervalMs = Number(target.interval_sec) * 1000;
+    const last = lastSweepAt.get(target.id);
+    if (intervalMs <= 1000) {
+      text = spin;
+    } else if (last == null) {
+      text = "—"; // no update seen yet since the page loaded
+    } else {
+      const remainingMs = last + intervalMs - Date.now();
+      text = `${Math.max(1, Math.ceil(remainingMs / 1000))}s`;
+    }
+  }
+
+  // Views showing several targets name which one the countdown belongs to
+  const showName = target && currentView !== "split";
+  const nameText = showName ? ` (${target.alias || target.host})` : "";
+  document.querySelectorAll(".update-indicator").forEach((el) => {
+    el.querySelector(".update-target").textContent = nameText;
+    el.querySelector(".update-value").textContent = text;
+  });
+}
+setInterval(tickUpdateIndicator, 150);
+
+setView(currentView);
 loadTargets();
 connectWebSocket();
