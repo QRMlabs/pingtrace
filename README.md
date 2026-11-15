@@ -87,6 +87,23 @@ because that's what got my brain re-interested in doing this. Do I want it to in
 #### SECURRRRRRITY
 since we're using nginx, is there a way I can roll a TLS cert so we can use https://hostname-port-whatever to get to the front end, having nginx present the secure side? IDK maybe there's a module for that I can just use that already exists. Seems useful. Most browsers hate http:// links now because people at large are inherently prone to not knowing what they're doing so instead of teaching, the IETF and Google are bent on TLS for everything by default, and if you don't things don't work. and OH you have a cert that's 30 days old? FOR SHAME. anyway maybe making the frontend compliant with this BS is a good idea for when the internet gets even more dumb.
 
+#### configurable Postgres host port in .env
+In my environment I needed to publish the database on a different host port to avoid clashing with another Postgres container on the same host:
+```yaml
+    ports:
+      - "5433:5432"
+```
+That should be settable in `.env` like the web port is, e.g. `POSTGRES_HOST_PORT=5433`.
+
+Note: the stock `compose.yml` doesn't publish the database port at all, since the app reaches the DB over the internal compose network. So the clash only shows up when you add a mapping, e.g. to connect to the DB from the host. Ideally the port mapping is optional and off by default, and when it's on, both the host port and bind address come from `.env` (`127.0.0.1` by default, so the DB isn't exposed to the network by accident).
+
+#### kill switch (pause all polling)
+A way to stop all pinging/tracing from the top bar without deleting targets or stopping containers.
+- Clicking the circled-dot "logo dot" next to PINGTRACE toggles it.
+- When polling is **stopped**: the dot turns bright red, and "not polling" shows just next to the PINGTRACE name in a Minecraft-style pixel font.
+- When polling is **running**: the blue dot slowly "undulates" between a darker and lighter shade of its current default color, to show it's active.
+- Needs a backend side too: the pause has to actually stop the `mtr` workers, not just the UI. It should survive a page reload, and probably a container restart.
+
 ## how to use this mess (DRAFT - not yet complete)
 
 ### clone
@@ -122,3 +139,56 @@ docker compose up -d
 
 ### use
 use your browser! http://127.0.0.1:8080 if you're running it locally on a docker (or whatever `PINGTRACE_PORT` you set). If you put this somewhere else, edit the URL to suit your needs.
+
+### running it behind nginx (or another reverse proxy)
+Live updates come through a WebSocket at `/ws/live`. Most reverse proxies don't pass WebSockets through unless you tell them to. If yours doesn't, the page loads fine but nothing refreshes, and the top of the page sits on **`time to update: ◴ reconnecting`**.
+
+For nginx, add a `location /ws/` block inside the same `server { ... }` block that already proxies PingTrace:
+
+```nginx
+server {
+    # ... your existing listen / server_name / ssl lines ...
+
+    location / {
+        proxy_pass http://YOUR-PINGTRACE-ADDRESS;   # whatever you already have
+        # ... your existing settings ...
+    }
+
+    # Lets the live-update WebSocket through
+    location /ws/ {
+        proxy_pass http://YOUR-PINGTRACE-ADDRESS;   # same as location /
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+- `proxy_http_version 1.1`: nginx talks HTTP/1.0 to the app by default, and HTTP/1.0 can't carry WebSockets.
+- `Upgrade` and `Connection`: nginx doesn't pass these through on its own, and they're what turn a normal request into a WebSocket.
+- `proxy_read_timeout`: keeps nginx from closing a long-lived connection. The app sends a heartbeat every 10s, so nginx's default 60s timeout would also work; this just gives extra room.
+- If nginx itself runs in a Docker container, `127.0.0.1` inside it means the nginx container, not your server. Copy the address your existing `location /` already uses.
+
+Then check the config and reload nginx:
+
+```sh
+sudo nginx -t                  # check the config for errors
+sudo systemctl reload nginx    # or: sudo nginx -s reload
+# if nginx runs in Docker:
+# docker exec <nginx-container> nginx -t && docker exec <nginx-container> nginx -s reload
+```
+
+Reload the PingTrace page. The indicator should switch from "reconnecting" to the countdown or spinner within a couple of seconds.
+
+**Still stuck?** Test the WebSocket directly. Run this on the server against the app's own port, then again against the URL you use in the browser:
+
+```sh
+curl -i -N --max-time 3 \
+  -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ==" \
+  http://127.0.0.1:8080/ws/live
+```
+
+`HTTP/1.1 101 Switching Protocols` means that path works. If the app's own port works but the browser URL doesn't, it's the proxy config. If neither works, check `docker logs --tail 50 pingtrace-app`.
