@@ -139,3 +139,56 @@ docker compose up -d
 
 ### use
 use your browser! http://127.0.0.1:8080 if you're running it locally on a docker (or whatever `PINGTRACE_PORT` you set). If you put this somewhere else, edit the URL to suit your needs.
+
+### running it behind nginx (or another reverse proxy)
+Live updates come through a WebSocket at `/ws/live`. Most reverse proxies don't pass WebSockets through unless you tell them to. If yours doesn't, the page loads fine but nothing refreshes, and the top of the page sits on **`time to update: ◴ reconnecting`**.
+
+For nginx, add a `location /ws/` block inside the same `server { ... }` block that already proxies PingTrace:
+
+```nginx
+server {
+    # ... your existing listen / server_name / ssl lines ...
+
+    location / {
+        proxy_pass http://YOUR-PINGTRACE-ADDRESS;   # whatever you already have
+        # ... your existing settings ...
+    }
+
+    # Lets the live-update WebSocket through
+    location /ws/ {
+        proxy_pass http://YOUR-PINGTRACE-ADDRESS;   # same as location /
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+- `proxy_http_version 1.1`: nginx talks HTTP/1.0 to the app by default, and HTTP/1.0 can't carry WebSockets.
+- `Upgrade` and `Connection`: nginx doesn't pass these through on its own, and they're what turn a normal request into a WebSocket.
+- `proxy_read_timeout`: keeps nginx from closing a long-lived connection. The app sends a heartbeat every 10s, so nginx's default 60s timeout would also work; this just gives extra room.
+- If nginx itself runs in a Docker container, `127.0.0.1` inside it means the nginx container, not your server. Copy the address your existing `location /` already uses.
+
+Then check the config and reload nginx:
+
+```sh
+sudo nginx -t                  # check the config for errors
+sudo systemctl reload nginx    # or: sudo nginx -s reload
+# if nginx runs in Docker:
+# docker exec <nginx-container> nginx -t && docker exec <nginx-container> nginx -s reload
+```
+
+Reload the PingTrace page. The indicator should switch from "reconnecting" to the countdown or spinner within a couple of seconds.
+
+**Still stuck?** Test the WebSocket directly. Run this on the server against the app's own port, then again against the URL you use in the browser:
+
+```sh
+curl -i -N --max-time 3 \
+  -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ==" \
+  http://127.0.0.1:8080/ws/live
+```
+
+`HTTP/1.1 101 Switching Protocols` means that path works. If the app's own port works but the browser URL doesn't, it's the proxy config. If neither works, check `docker logs --tail 50 pingtrace-app`.
