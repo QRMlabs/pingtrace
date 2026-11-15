@@ -14,6 +14,19 @@ logger = logging.getLogger("pingtrace.worker")
 MTR_TIMEOUT_SEC = float(os.getenv("PINGTRACE_MTR_TIMEOUT", "10"))
 MTR_MAX_HOPS = int(os.getenv("PINGTRACE_MAX_HOPS", "30"))
 
+# mtr waits a "grace time" after its last probe for late replies (default 5s). With one
+# probe round per run (-c 1), that wait dominated every run (~5.2s), so every target really
+# updated about every 5s whatever its interval. We scale the grace time to the interval,
+# leaving MTR_HEADROOM_SEC for sending probes + saving results, so each run fits in its slot.
+# Trade-off: a reply slower than the grace time counts as a drop for that sample.
+MTR_MAX_GRACE_SEC = 5.0
+MTR_MIN_GRACE_SEC = 0.2
+MTR_HEADROOM_SEC = 0.3
+
+
+def grace_time_for(interval: float) -> float:
+    return round(min(MTR_MAX_GRACE_SEC, max(MTR_MIN_GRACE_SEC, interval - MTR_HEADROOM_SEC)), 2)
+
 
 class TraceManager:
     def __init__(self) -> None:
@@ -105,9 +118,12 @@ class TraceManager:
         finally:
             self._dns_inflight.discard(ip_addr)
 
-    async def _run_mtr(self, host: str, proto_flags: list[str]) -> tuple[int | None, bytes, bytes]:
+    async def _run_mtr(
+        self, host: str, proto_flags: list[str], grace_sec: float
+    ) -> tuple[int | None, bytes, bytes]:
         proc = await asyncio.create_subprocess_exec(
-            "mtr", "--json", "--no-dns", "-c", "1", "-i", "0.1", "-m", str(MTR_MAX_HOPS), *proto_flags, host,
+            "mtr", "--json", "--no-dns", "-c", "1", "-i", "0.1", "-G", str(grace_sec),
+            "-m", str(MTR_MAX_HOPS), *proto_flags, host,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -125,18 +141,24 @@ class TraceManager:
             raise
 
     async def _poll_target(self, target_id: int) -> None:
-        """Continuously executes mtr --json for a single target on its configured interval."""
+        """Runs mtr --json for a single target at a fixed rate: one run starts every interval.
+
+        Scheduling against fixed start times (instead of "sleep interval after each run")
+        keeps updates on a steady beat, so the UI's countdown and graphs line up with the
+        configured interval.
+        """
+        loop = asyncio.get_running_loop()
+        next_start = loop.time()
         while True:
             target = self._targets.get(target_id)
             if target is None:
                 return
             host = target["host"]
             interval = max(0.5, float(target["interval_sec"]))
-            loop_start = asyncio.get_running_loop().time()
             try:
                 proto = target.get("protocol") or "icmp"
                 proto_flags = ["-u"] if proto == "udp" else (["-T", "-P", "443"] if proto == "tcp" else [])
-                returncode, stdout, stderr = await self._run_mtr(host, proto_flags)
+                returncode, stdout, stderr = await self._run_mtr(host, proto_flags, grace_time_for(interval))
 
                 if returncode == 0 and stdout:
                     data = json.loads(stdout.decode("utf-8"))
@@ -170,8 +192,12 @@ class TraceManager:
             except Exception as exc:
                 logger.error("Error polling %s: %s", host, exc)
 
-            elapsed = asyncio.get_running_loop().time() - loop_start
-            await asyncio.sleep(max(0.1, interval - elapsed))
+            next_start += interval
+            now = loop.time()
+            if next_start < now:
+                # Fell behind (slow run or DB); skip missed slots instead of bursting to catch up
+                next_start = now
+            await asyncio.sleep(next_start - now)
 
 
 trace_manager = TraceManager()

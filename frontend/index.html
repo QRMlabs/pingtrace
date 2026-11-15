@@ -47,9 +47,10 @@
       </select>
 
       <div class="segmented" id="viewSwitcher">
-        <button data-view="split" class="active">Split View</button>
-        <button data-view="compact">Row View</button>
-        <button data-view="terminal">Terminal / NOC</button>
+        <button data-view="overview" title="One large graph per target (destination only)">Overview</button>
+        <button data-view="split" class="active" title="One target's hops, pick which ones to graph">Selectable</button>
+        <button data-view="compact" title="Every target's full path as a tree">Trace View</button>
+        <button data-view="terminal" title="Console-style watchlist">NOC View</button>
       </div>
 
       <select id="themeSelect" title="Color Theme">
@@ -61,9 +62,16 @@
     </div>
   </header>
 
-  <!-- Mode 1 & 2: Split View & Compact Row View -->
+  <!-- Overview, Selectable & Trace views -->
   <main class="workspace" id="standardWorkspace">
-    <section class="panel-table">
+    <div class="view-statusbar">
+      <span class="update-indicator">time to update<span class="update-target"></span>: <span class="update-value">◴</span></span>
+      <label id="autoScaleLabel" class="autoscale-toggle" title="Shrink/grow the graphs so they all fit without scrolling">
+        <input type="checkbox" id="autoScaleCharts" /> Auto-scale graphs
+      </label>
+    </div>
+
+    <section class="panel-table" id="tablePanel">
       <table>
         <thead>
           <tr>
@@ -85,6 +93,9 @@
       </table>
     </section>
 
+    <!-- Drag to resize the table vs. graphs split (Selectable view). Double-click to reset. -->
+    <div class="panel-resizer" id="panelResizer" title="Drag to resize · double-click to reset"></div>
+
     <section class="panel-charts" id="chartsPanel">
       <div id="chartsEmptyMsg" style="color: var(--text-muted); padding: 12px;">
         Check one or more hops in the table above to display stacked time-series latency &amp; packet-loss graphs.
@@ -93,13 +104,14 @@
     </section>
   </main>
 
-  <!-- Mode 3: Terminal / NOC View (PowerShell Watchlist Style) -->
+  <!-- NOC View (PowerShell Watchlist Style) -->
   <main class="terminal-view hidden" id="terminalWorkspace">
-    <div style="margin-bottom: 14px; color: #888; font-size: 13px;">
+    <div style="margin-bottom: 12px; color: #888; font-size: 12px;">
       LIVE WATCHLIST &nbsp;|&nbsp; <span id="terminalClock"></span> &nbsp;|&nbsp;
       <label style="cursor: pointer;">
         <input type="checkbox" id="terminalAllTargets" checked /> Show all monitored targets
       </label>
+      &nbsp;|&nbsp; <span class="update-indicator">time to update<span class="update-target"></span>: <span class="update-value">◴</span></span>
     </div>
     <table>
       <thead>
