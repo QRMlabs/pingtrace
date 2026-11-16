@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import socket
+import time
 from datetime import datetime, timezone
 from typing import Callable, Awaitable
 
@@ -37,6 +39,10 @@ class TraceManager:
         self._bg_tasks: set[asyncio.Task] = set()
         self._listeners: set[Callable[[dict], Awaitable[None]]] = set()
         self._supervisor_task: asyncio.Task | None = None
+        # Health bookkeeping (exposed via /health)
+        self.last_ok_at: dict[int, float] = {}  # target_id -> time.time() of last recorded sweep
+        self.last_error: dict[int, str] = {}  # target_id -> most recent failure message
+        self.supervisor_ok_at: float | None = None
 
     def add_listener(self, callback: Callable[[dict], Awaitable[None]]) -> None:
         self._listeners.add(callback)
@@ -66,7 +72,8 @@ class TraceManager:
         """Syncs running worker loops with active targets in PostgreSQL every second."""
         while True:
             try:
-                targets = await db.get_active_targets()
+                targets = await asyncio.wait_for(db.get_active_targets(), timeout=10)
+                self.supervisor_ok_at = time.time()
                 active_ids = {t["id"] for t in targets}
 
                 # Stop removed or paused targets
@@ -74,6 +81,8 @@ class TraceManager:
                     if tid not in active_ids:
                         _, task = self._tasks.pop(tid)
                         self._targets.pop(tid, None)
+                        self.last_ok_at.pop(tid, None)
+                        self.last_error.pop(tid, None)
                         task.cancel()
                         logger.info("Stopped worker for target_id=%s", tid)
 
@@ -126,15 +135,17 @@ class TraceManager:
             "-m", str(MTR_MAX_HOPS), *proto_flags, host,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # Own process group, so a timeout can kill mtr *and* its helpers together
+            start_new_session=True,
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=MTR_TIMEOUT_SEC)
             return proc.returncode, stdout, stderr
         except BaseException:
-            # Timeout or cancellation: don't leave an orphaned mtr process running
+            # Timeout or cancellation: kill mtr and its helpers (mtr-packet, forked child)
             if proc.returncode is None:
                 try:
-                    proc.kill()
+                    os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 await proc.wait()
@@ -164,6 +175,8 @@ class TraceManager:
                     data = json.loads(stdout.decode("utf-8"))
                     hubs = data.get("report", {}).get("hubs", [])
                     live_hops = await db.record_hop_sweep(target, hubs)
+                    self.last_ok_at[target_id] = time.time()
+                    self.last_error.pop(target_id, None)
 
                     # Attach cached reverse DNS names without blocking the ping loop
                     for hop in live_hops:
@@ -183,13 +196,17 @@ class TraceManager:
                         }
                     )
                 else:
-                    logger.warning("mtr failed for %s: %s", host, stderr.decode().strip())
+                    msg = stderr.decode().strip() or f"mtr exited with code {returncode}"
+                    self.last_error[target_id] = msg
+                    logger.warning("mtr failed for %s: %s", host, msg)
 
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
+                self.last_error[target_id] = f"mtr timed out after {MTR_TIMEOUT_SEC}s"
                 logger.warning("mtr timed out for %s after %ss (killed)", host, MTR_TIMEOUT_SEC)
             except Exception as exc:
+                self.last_error[target_id] = str(exc)
                 logger.error("Error polling %s: %s", host, exc)
 
             next_start += interval

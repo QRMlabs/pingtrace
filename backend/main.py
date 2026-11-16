@@ -1,14 +1,19 @@
 import asyncio
+import logging
 import math
+import os
 import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend import db
 from backend.worker import trace_manager
+
+# Timestamped app logs (worker start/stop, mtr failures, supervisor errors)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
 class TargetCreate(BaseModel):
@@ -23,6 +28,7 @@ class TargetCreate(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.started_at = time.time()
     await db.init_pool()
     await trace_manager.start()
     yield
@@ -39,9 +45,75 @@ async def serve_index():
     return FileResponse("frontend/index.html")
 
 
+def _process_counts() -> tuple[int, int]:
+    """(total processes, zombies) visible in this container."""
+    total = zombies = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("State:"):
+                        total += 1
+                        if "Z" in line.split()[1]:
+                            zombies += 1
+                        break
+        except OSError:
+            pass
+    return total, zombies
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    """Liveness + data-collection health. Returns 503 when collection looks stuck.
+
+    "degraded" if any active target hasn't recorded a sweep in max(30s, 5x its interval),
+    the supervisor loop has stalled, or zombie processes are piling up.
+    """
+    now = time.time()
+    problems: list[str] = []
+
+    sup_age = None if trace_manager.supervisor_ok_at is None else round(now - trace_manager.supervisor_ok_at, 1)
+    if sup_age is None or sup_age > 30:
+        problems.append("supervisor loop stalled")
+
+    targets_out = []
+    for tid, t in sorted(trace_manager._targets.items()):
+        last_ok = trace_manager.last_ok_at.get(tid)
+        age = None if last_ok is None else round(now - last_ok, 1)
+        limit = max(30.0, 5 * float(t["interval_sec"]))
+        stale = age is None or age > limit
+        targets_out.append(
+            {
+                "id": tid,
+                "host": t["host"],
+                "interval_sec": t["interval_sec"],
+                "seconds_since_last_sweep": age,
+                "stale": stale,
+                "last_error": trace_manager.last_error.get(tid),
+            }
+        )
+    started_at = getattr(app.state, "started_at", now)
+    if now - started_at > 60:  # give workers a minute to start before judging
+        stale_hosts = [t["host"] for t in targets_out if t["stale"]]
+        if stale_hosts:
+            problems.append("no recent data for: " + ", ".join(stale_hosts))
+
+    total_procs, zombies = _process_counts()
+    if zombies > 50:
+        problems.append(f"{zombies} zombie processes")
+
+    pool = db.pool
+    body = {
+        "status": "degraded" if problems else "ok",
+        "problems": problems,
+        "supervisor_seconds_since_ok": sup_age,
+        "targets": targets_out,
+        "processes": {"total": total_procs, "zombies": zombies},
+        "db_pool": None if pool is None else {"size": pool.get_size(), "idle": pool.get_idle_size()},
+    }
+    return JSONResponse(body, status_code=503 if problems else 200)
 
 
 @app.get("/api/targets")
