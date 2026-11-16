@@ -34,6 +34,14 @@ services:
       PINGTRACE_MAX_HOPS: ${PINGTRACE_MAX_HOPS:-30}
       PINGTRACE_MTR_TIMEOUT: ${PINGTRACE_MTR_TIMEOUT:-10}
       PINGTRACE_DB_POOL_SIZE: ${PINGTRACE_DB_POOL_SIZE:-10}
+    healthcheck:
+      # Marks the container "unhealthy" in `docker ps` when data collection is stuck.
+      # (Docker doesn't restart unhealthy containers on its own.)
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
     cap_add:
       - NET_RAW
     sysctls:
