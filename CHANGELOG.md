@@ -12,6 +12,40 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 13:14:19 -0500: Track hops by router; route-change markers and highlighted IPs
+
+- **Branch:** `20261127-router-identity` (built on `20261127-health-favicon`)
+- **Commit:** `d219ffe`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Fixed
+- **Graphs could show the wrong router when the path changed.** Hops were identified by position, so when a router appeared or disappeared partway along the route, everything after it shifted. Graphs, stats, and checkmarks then briefly picked up a neighboring router's data. Every hop is now identified by router, which is option B in `docs/hop-identity.md`:
+  - **Row and series keys:** table rows and graph series are keyed `dest`, `ip:<router>`, or `pos:<n>` (for hops that have never answered).
+  - **Selections:** Selectable checkmarks and graphs follow a router when the route moves it. A router that leaves the path keeps its graph, titled "no longer in the path (pinned)".
+  - **Unanswered probes:** counted against the router last seen at that position, so rows no longer flicker to `???` and per-router loss stays visible.
+  - **Stats and graph series:** grouped by router. `/summary` rows include their `key`. `/history?by=ip` returns `series` keyed the same way, plus each key's current position.
+
+### Added
+- **Route-change tracking:** every time a different router answers at a hop position, it's recorded.
+  - **Tables:** the IP of any hop whose router has changed since the target was added is shown in a distinct blue-violet (new per-theme `--route-changed` color) in Selectable, Trace View, and NOC. Hovering shows the number of changes, when the last one was, and the routers seen there.
+  - **Graphs:** thin vertical markers where the route changed at or before that hop on the path, with a "┃ route change" legend. Destination graphs show every change.
+  - **Storage:** `route_changes` holds each event and is kept as long as ping history (90 days); it drives the graph markers. `hop_route_stats` holds the per-position lifetime totals and never expires; it drives the table colors.
+  - **API:** `/summary` and `/api/states` rows include `route_changes`, `last_route_change`, and `routers_seen`. `/history` includes `route_changes` markers.
+
+### Changed
+- The 1-minute rollup is rebuilt automatically to include the router IP (in the background; long ranges are just slower until it finishes).
+- **One-time backfill:** at startup, route changes are derived from existing history. Tested on an old-style database: the rollup was rebuilt and past route changes were found.
+
+### Docs
+- `docs/hop-identity.md` marked done. Option D (grouping routers that take turns at one position) is noted as the possible next step.
+- README: the known issue moved to "Implemented changes / fixes", plus a new wish-list entry for route-change tracking.
+
+### Notes
+- Data recorded before this change stored unanswered probes as `???`, so older history shows less loss for individual routers.
+- On paths where traffic alternates between parallel links, the hops involved will show as changed, and graphs will have frequent markers. That's accurate, but it can be busy.
+
+---
+
 ## 2026-11-27 13:00:44 -0500: Health warnings for single targets; favicon
 
 - **Branch:** `20261127-health-favicon`
