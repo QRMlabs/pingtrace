@@ -11,6 +11,12 @@
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
 </head>
 <body>
+  <!-- Shown when the server's code was updated on disk but the app hasn't been restarted -->
+  <div id="restartBanner" class="restart-banner hidden" role="alert">
+    ⚠ The server's code was updated, but the app hasn't been restarted yet, so it's still
+    running the old version and some things may not work. Restart the app container, e.g.
+    <code>docker restart pingtrace-app</code>, then reload this page.
+  </div>
   <header class="topbar">
     <div class="brand">
       <!-- Kill switch: click the dot to stop/resume all polling -->

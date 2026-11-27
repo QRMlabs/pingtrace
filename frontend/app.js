@@ -1296,8 +1296,10 @@ function connectWebSocket() {
   lastSocketMsgAt = Date.now();
 
   ws.onopen = () => {
-    // Catch up on anything missed while disconnected (including kill switch changes)
+    // Catch up on anything missed while disconnected (including kill switch changes, and
+    // a server that was restarted with new code)
     loadPollingState();
+    loadServerConfig();
     refreshCurrentView();
   };
 
@@ -1421,12 +1423,22 @@ if (POPOUT) {
   setView(currentView);
 }
 
-apiFetch("/api/config")
-  .then((r) => (r.ok ? r.json() : null))
-  .then((cfg) => {
-    if (cfg) retentionDays = cfg.retention_days;
-  })
-  .catch(() => {});
+// Server settings, plus the "restart needed" check: if the server's code was updated on
+// disk (e.g. after a git pull) without restarting the app, show a warning banner instead
+// of half-working. Checked at load, on every reconnect, and once a minute.
+async function loadServerConfig() {
+  try {
+    const res = await apiFetch("/api/config");
+    if (!res.ok) return;
+    const cfg = await res.json();
+    retentionDays = cfg.retention_days;
+    $("restartBanner").classList.toggle("hidden", !cfg.restart_needed);
+  } catch (err) {
+    console.warn("Couldn't load server config:", err);
+  }
+}
+loadServerConfig();
+setInterval(loadServerConfig, 60000);
 
 loadTargets();
 connectWebSocket();

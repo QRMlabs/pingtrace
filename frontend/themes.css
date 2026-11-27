@@ -129,6 +129,22 @@ body {
   overflow: hidden;
 }
 
+/* "Restart needed" warning (server code updated but not restarted) */
+.restart-banner {
+  padding: 8px 16px;
+  background: #7c2d12;
+  color: #fff7ed;
+  font-size: 13px;
+  border-bottom: 1px solid #ea580c;
+}
+
+.restart-banner code {
+  font-family: var(--font-mono);
+  background: rgba(0, 0, 0, 0.3);
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
 /* Top Toolbar */
 .topbar {
   background: var(--bg-panel);
