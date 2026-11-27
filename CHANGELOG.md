@@ -12,6 +12,52 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 09:27:58 -0500: Accurate destination loss and honest loss bars
+
+- **Branch:** `20261127-loss-accuracy`
+- **Commit:** `2dee601`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Fixed
+- **Outages were invisible on the destination graph.** mtr stops reporting at the first unanswered hop after the last one that replied. During a blip it might report hops 1–2 plus `3:???` for a 14-hop path, so the destination got no sample at all for that sweep, not even a drop. In local data, 1.1.1.1 showed 0.0% loss despite real outages. The missing hops, up to the known destination, are now recorded as drops.
+- **Overview sometimes graphed the wrong router ("temporary red").** Overview treated whatever was currently the last hop as the destination. After a truncated sweep, or when the route changed length, it briefly graphed an intermediate router instead. Those routers drop 7–12% of probes from rate-limiting, so the graph flashed red for a cycle or two. Now:
+  - Each sweep's destination sample is flagged when it's recorded (`ping_samples.is_dest`, added automatically at startup), and Overview reads the destination by that flag.
+  - The destination series stays one series even when the route moves the destination between hop numbers.
+  - The path is only treated as shorter when the destination actually answers at a lower hop.
+- **Loss bars exaggerated loss.** Each bar was drawn at least 2px wide, so on 30–60 minute windows (1-second data points) a single dropped probe looked like a solid wall of loss. The server now sizes data points to the graph's pixel width (`max_points`, snapped to round bucket sizes) and reports the bucket size. Each loss bar is exactly one bucket wide, with height equal to the share of probes lost in it.
+
+### Docs
+- `docs/hop-identity.md`: status updated. The destination is handled; intermediate hops and Selectable's per-hop graphs are still grouped by position.
+
+### Notes
+- Data recorded before this change has no destination flag and no filled-in drops. Overview falls back to the old behavior for those rows, so older history keeps its quirks.
+
+---
+
+## 2026-11-15 22:41:18 -0500: Fix process leak that stopped data collection
+
+- **Branch:** `20261115-process-leak-fix`
+- **Commit:** `b1ba853`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Fixed
+- **Data collection stopped after less than an hour.** Each `mtr` run left a forked child behind that was handed to the container's process #1 (the Python web server), which never cleaned them up. They piled up as zombie processes, about one per run (124 in 60 seconds with two targets), until the container hit its process limit. Then `mtr` failed with "Unable to start net module", and even `docker exec` couldn't start a shell. The image now runs `tini` as process #1, which cleans them up; zombies stay at 0.
+- A timed-out `mtr` now gets its whole process group killed, helpers included.
+- The supervisor's database query has a 10-second timeout so it can't hang.
+
+### Added
+- `/health` reports:
+  - Per target: seconds since its last successful sweep, and its last error.
+  - Total and zombie process counts, and database pool usage.
+- `/health` returns 503 "degraded" when any target has no data for 30s or 5× its interval (whichever is longer), the supervisor stalls, or zombies exceed 50.
+- A `compose.yml` healthcheck that marks the container `unhealthy` in `docker ps` when `/health` reports a problem. Docker doesn't restart unhealthy containers on its own.
+- Timestamped logs, including workers starting and stopping.
+
+### Notes
+- Deploying this needs an image rebuild: `docker compose up -d --build`.
+
+---
+
 ## 2026-11-15 00:13:09 -0500: README: running behind nginx
 
 - **Branch:** `20261115-readme-todos`
