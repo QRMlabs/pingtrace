@@ -12,6 +12,35 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 09:34:42 -0500: Time ranges, pop-out graphs, 90-day retention
+
+- **Branch:** `20261127-time-ranges` (built on `20261127-loss-accuracy`)
+- **Commit:** `60ebe58`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Added
+- **More presets:** the range picker gains Last 2 days, 5 days, and 7 days.
+- **Custom…:** "last N" minutes, hours, days, weeks, months (30 days), or years (365 days), as a live range. It warns when the range reaches further back than the data is kept. Once applied, it shows in the picker as its own entry (e.g. "Last 3 weeks").
+- **Absolute…:** start and end as `YYYY/MM/DD HH:MM:SS` in local time, prefilled with the last hour. Impossible dates and backwards ranges are rejected. Graphs, tables, and NOC View show that range and **stop live-updating**; the countdown shows "— fixed range, not live".
+- **Pop-out graphs:** a ⧉ button on every graph opens just that graph in its own window. Live ranges keep updating; absolute ranges stay fixed. The graph fills the window and refits when resized.
+- **Configurable retention:** `PINGTRACE_RETENTION_DAYS` (default **90**, minimum 7) in `.env`, `compose.yml`, and the README settings table.
+
+### Changed
+- **Data retention went from 30 to 90 days.** At startup (safe to repeat) the app also:
+  - Switches to 1-day storage chunks.
+  - Compresses data older than 1 day, typically to a tenth of the size or less.
+  - Creates a 1-minute rollup (`ping_samples_1m`) that TimescaleDB keeps up to date, including the newest minutes. Existing history is backfilled into it in the background.
+- **Long ranges read from the rollup:** graphs with data points of a minute or more, and table stats over an hour or more. A 7-day graph reads about 10,000 rows per hop instead of about 600,000.
+- **API:** `/summary` and `/history` accept `window_minutes` (now fractional) or `start` and `end` (epoch seconds). `/history` returns `range_start` and `range_end`, which the graphs use for their time axis. New `/api/config` endpoint returns `retention_days`.
+- **Time axis:** tick spacing and labels work for spans from minutes to years, aligned to local time, so day ticks land on midnight.
+
+### Notes
+- After deploying, the first startup sets up compression and starts the rollup backfill. On a big database the backfill can take a few minutes; graphs work meanwhile, just slower for long ranges.
+- No image rebuild is needed. `docker compose up -d` recreates the app container with the new setting.
+- Absolute ranges show historical stats next to the current path; the hop list itself is the current one.
+
+---
+
 ## 2026-11-27 09:27:58 -0500: Accurate destination loss and honest loss bars
 
 - **Branch:** `20261127-loss-accuracy`
