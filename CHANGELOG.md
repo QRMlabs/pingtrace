@@ -12,6 +12,31 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 13:00:44 -0500: Health warnings for single targets; favicon
+
+- **Branch:** `20261127-health-favicon`
+- **Commit:** `9a7dd26`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Changed
+- **One bad target no longer marks the container `unhealthy`.** `/health` returns 503 "degraded" only for app-wide problems:
+  - No target is collecting data at all.
+  - The supervisor loop has stalled.
+  - Leftover (zombie) processes are piling up.
+
+  A single target with no recent data (e.g. a typo'd hostname, or a host that's down) now goes in a new `warnings` list, with status `"warning"` and HTTP 200. Tested: one good and one bad target gives 200 "warning"; only the bad target gives 503 "degraded".
+
+### Added
+- **Favicon:** the ◉ logo as the browser tab icon (`frontend/icons/`).
+  - An SVG version, plus a 32px PNG and a 180px home-screen icon for iOS.
+  - `/favicon.ico` serves the PNG, which ends the 404 in the logs.
+  - The tab icon switches to a red version while polling is stopped (kill switch), so a stopped instance is obvious even from a background tab.
+
+### Docs
+- README: implemented-list entries for both changes, and the kill-switch section mentions the red tab icon.
+
+---
+
 ## 2026-11-27 10:26:57 -0500: README: implemented changes / fixes section
 
 - **Branch:** `20261127-db-port`

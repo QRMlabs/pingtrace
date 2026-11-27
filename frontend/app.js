@@ -955,6 +955,8 @@ function renderPollingState() {
     : "Polling is running. Click to stop all polling.";
   dot.setAttribute("aria-pressed", String(pollingPaused));
   $("pausedLabel").classList.toggle("hidden", !pollingPaused);
+  // Red tab icon while stopped, so it's obvious even from a background tab
+  $("favicon").href = pollingPaused ? "/static/icons/favicon-stopped.svg" : "/static/icons/favicon.svg";
 }
 
 function setPollingPaused(paused) {
