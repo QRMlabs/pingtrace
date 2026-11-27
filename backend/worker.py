@@ -43,6 +43,10 @@ class TraceManager:
         self.last_ok_at: dict[int, float] = {}  # target_id -> time.time() of last recorded sweep
         self.last_error: dict[int, str] = {}  # target_id -> most recent failure message
         self.supervisor_ok_at: float | None = None
+        # Kill switch: when paused, no mtr runs at all. Saved in the DB so it survives
+        # page reloads and container restarts.
+        self.paused = False
+        self.paused_changed_at: datetime | None = None
 
     def add_listener(self, callback: Callable[[dict], Awaitable[None]]) -> None:
         self._listeners.add(callback)
@@ -58,8 +62,31 @@ class TraceManager:
                 logger.debug("WebSocket listener error: %s", exc)
 
     async def start(self) -> None:
+        value, changed_at = await db.get_setting("polling_paused")
+        self.paused = value == "true"
+        self.paused_changed_at = changed_at
+        if self.paused:
+            logger.warning("Polling is PAUSED (kill switch); no targets will be pinged until resumed")
         self._supervisor_task = asyncio.create_task(self._supervise_targets())
         logger.info("TraceManager supervisor started")
+
+    async def set_paused(self, paused: bool) -> None:
+        """Kill switch. Pausing stops every worker immediately (killing any running mtr)."""
+        self.paused_changed_at = await db.set_setting("polling_paused", "true" if paused else "false")
+        self.paused = paused
+        if paused:
+            self._stop_all_workers()
+            logger.warning("Polling PAUSED via kill switch")
+        else:
+            logger.info("Polling RESUMED via kill switch")
+        await self._broadcast({"type": "polling", "paused": paused})
+
+    def _stop_all_workers(self) -> None:
+        for tid, (_, task) in list(self._tasks.items()):
+            task.cancel()  # cancellation kills the running mtr's whole process group
+        self._tasks.clear()
+        self.last_ok_at.clear()
+        self.last_error.clear()
 
     async def stop(self) -> None:
         if self._supervisor_task:
@@ -74,13 +101,19 @@ class TraceManager:
             try:
                 targets = await asyncio.wait_for(db.get_active_targets(), timeout=10)
                 self.supervisor_ok_at = time.time()
+                # Keep target settings current even while paused (used by /health)
+                self._targets = {t["id"]: t for t in targets}
+                if self.paused:
+                    if self._tasks:
+                        self._stop_all_workers()
+                    await asyncio.sleep(1)
+                    continue
                 active_ids = {t["id"] for t in targets}
 
                 # Stop removed or paused targets
                 for tid in list(self._tasks.keys()):
                     if tid not in active_ids:
                         _, task = self._tasks.pop(tid)
-                        self._targets.pop(tid, None)
                         self.last_ok_at.pop(tid, None)
                         self.last_error.pop(tid, None)
                         task.cancel()

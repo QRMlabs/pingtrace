@@ -5,6 +5,7 @@ let currentView = "split";
 // fixed absolute range ({mode:"absolute", start, end} in epoch seconds), which is static.
 let range = { mode: "live", minutes: 15 };
 let retentionDays = 90;
+let pollingPaused = false; // kill switch state (server is the source of truth)
 // Graph selections per target: targetId -> Set of hop numbers. A target that isn't in the
 // map has never been viewed, so it gets the default (destination hop only) on first view.
 const hopSelections = new Map();
@@ -943,6 +944,51 @@ async function refreshPopoutNow() {
   ]);
 }
 
+// --- Kill switch (logo dot) ---
+// Stops all pinging server-side. The state is saved in the database, so it survives page
+// reloads and container restarts, and every open browser is told when it changes.
+function renderPollingState() {
+  const dot = $("killSwitch");
+  dot.classList.toggle("stopped", pollingPaused);
+  dot.title = pollingPaused
+    ? "Polling is STOPPED. Click to resume."
+    : "Polling is running. Click to stop all polling.";
+  dot.setAttribute("aria-pressed", String(pollingPaused));
+  $("pausedLabel").classList.toggle("hidden", !pollingPaused);
+}
+
+function setPollingPaused(paused) {
+  pollingPaused = paused;
+  if (paused) lastSweepAt.clear();
+  renderPollingState();
+}
+
+async function loadPollingState() {
+  try {
+    const res = await apiFetch("/api/polling");
+    if (res.ok) setPollingPaused((await res.json()).paused);
+  } catch (err) {
+    console.warn("Couldn't load polling state:", err);
+  }
+}
+
+$("killSwitch").addEventListener("click", async () => {
+  const dot = $("killSwitch");
+  dot.disabled = true;
+  try {
+    const res = await apiFetch("/api/polling", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: !pollingPaused }),
+    });
+    if (res.ok) setPollingPaused((await res.json()).paused);
+  } catch (err) {
+    console.warn("Kill switch failed:", err);
+  } finally {
+    dot.disabled = false;
+  }
+});
+
 // --- Auto-scale toggle (remembered across reloads) ---
 $("autoScaleCharts").checked = localStorage.getItem(AUTO_SCALE_KEY) === "1";
 $("autoScaleCharts").addEventListener("change", (e) => {
@@ -1173,13 +1219,18 @@ function connectWebSocket() {
   lastSocketMsgAt = Date.now();
 
   ws.onopen = () => {
-    // Catch up on anything missed while disconnected
+    // Catch up on anything missed while disconnected (including kill switch changes)
+    loadPollingState();
     refreshCurrentView();
   };
 
   ws.onmessage = (event) => {
     lastSocketMsgAt = Date.now();
     const msg = JSON.parse(event.data);
+    if (msg.type === "polling") {
+      setPollingPaused(msg.paused); // kill switch flipped (maybe from another browser)
+      return;
+    }
     if (msg.type === "sweep") {
       // A fixed (absolute) range is static: ignore live updates entirely
       if (isAbsolute()) return;
@@ -1238,7 +1289,9 @@ function tickUpdateIndicator() {
   const target = targets.find((t) => t.id === activeTargetId);
 
   let text;
-  if (isAbsolute()) {
+  if (pollingPaused) {
+    text = "— polling stopped";
+  } else if (isAbsolute()) {
     text = "— fixed range, not live";
   } else if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
     text = `${spin} reconnecting`;

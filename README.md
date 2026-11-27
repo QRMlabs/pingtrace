@@ -97,13 +97,6 @@ That should be settable in `.env` like the web port is, e.g. `POSTGRES_HOST_PORT
 
 Note: the stock `compose.yml` doesn't publish the database port at all, since the app reaches the DB over the internal compose network. So the clash only shows up when you add a mapping, e.g. to connect to the DB from the host. Ideally the port mapping is optional and off by default, and when it's on, both the host port and bind address come from `.env` (`127.0.0.1` by default, so the DB isn't exposed to the network by accident).
 
-#### kill switch (pause all polling)
-A way to stop all pinging/tracing from the top bar without deleting targets or stopping containers.
-- Clicking the circled-dot "logo dot" next to PINGTRACE toggles it.
-- When polling is **stopped**: the dot turns bright red, and "not polling" shows just next to the PINGTRACE name in a Minecraft-style pixel font.
-- When polling is **running**: the blue dot slowly "undulates" between a darker and lighter shade of its current default color, to show it's active.
-- Needs a backend side too: the pause has to actually stop the `mtr` workers, not just the UI. It should survive a page reload, and probably a container restart.
-
 ## how to use this mess (DRAFT - not yet complete)
 
 ### clone
@@ -140,6 +133,14 @@ docker compose up -d
 
 ### use
 use your browser! http://127.0.0.1:8080 if you're running it locally on a docker (or whatever `PINGTRACE_PORT` you set). If you put this somewhere else, edit the URL to suit your needs.
+
+### stopping all polling (kill switch)
+Click the pulsing **◉** dot next to PINGTRACE in the top-left corner to stop all pinging and tracing at once. Your targets aren't deleted.
+- **Stopped:** the dot turns solid red, "not polling" appears under the name, and the countdown shows "polling stopped".
+- **Resuming:** click the dot again.
+- **It sticks:** the setting is saved in the database, so it survives page reloads and container restarts, and every open browser shows the same state.
+- **Health:** while stopped, `/health` reports `"status": "paused"` (still HTTP 200), so the container doesn't show as unhealthy.
+- **From the command line:** `curl -X POST http://127.0.0.1:8080/api/polling -H 'content-type: application/json' -d '{"paused": true}'` (`false` to resume).
 
 ### running it behind nginx (or another reverse proxy)
 Live updates come through a WebSocket at `/ws/live`. Most reverse proxies don't pass WebSockets through unless you tell them to. If yours doesn't, the page loads fine but nothing refreshes, and the top of the page sits on **`time to update: ◴ reconnecting`**.
