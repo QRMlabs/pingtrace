@@ -15,10 +15,10 @@ A commit can't contain its own ID, so changelog updates are committed separately
 ## 2026-11-27 14:19:00 -0500: Track hops by router; route-change markers and highlighted IPs
 
 - **Branch:** `20261127-cleanups`
-- **Commit:** `pending`
+- **Commit:** `7c2e1de`
 - **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
 
-### Fixed
+### Docs
 - **Moved documentation into the `docs` folder** Because that's where they should be.
   - **made `Initial Design and Issues.md`** file to hold all the info I documented before having a `CHANGELOG.md` file.
   - **cleaned up my diatribe** moved "the story of my life" into `just-why.md` because nobody will care.
