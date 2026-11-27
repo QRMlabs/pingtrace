@@ -1,0 +1,19 @@
+# Optional: publish the PingTrace database on the host, e.g. to connect with psql or a
+# GUI client from outside Docker. The app itself doesn't need this; it reaches the
+# database over the internal compose network.
+#
+# Off by default. To turn it on, add this line to .env (see .env.example):
+#   COMPOSE_FILE=compose.yml:compose.db-port.yml
+# or run compose with both files:
+#   docker compose -f compose.yml -f compose.db-port.yml up -d
+#
+# Host port and bind address come from .env:
+#   POSTGRES_HOST_PORT  host port to publish on (default 5432; pick another, e.g. 5433,
+#                       if something else on the host already uses 5432)
+#   POSTGRES_HOST_BIND  host address to listen on (default 127.0.0.1 = this machine only;
+#                       0.0.0.0 exposes the database to your network, so use a strong
+#                       POSTGRES_PASSWORD if you do that)
+services:
+  db:
+    ports:
+      - "${POSTGRES_HOST_BIND:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"

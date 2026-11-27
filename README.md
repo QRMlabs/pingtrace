@@ -87,16 +87,6 @@ because that's what got my brain re-interested in doing this. Do I want it to in
 #### SECURRRRRRITY
 since we're using nginx, is there a way I can roll a TLS cert so we can use https://hostname-port-whatever to get to the front end, having nginx present the secure side? IDK maybe there's a module for that I can just use that already exists. Seems useful. Most browsers hate http:// links now because people at large are inherently prone to not knowing what they're doing so instead of teaching, the IETF and Google are bent on TLS for everything by default, and if you don't things don't work. and OH you have a cert that's 30 days old? FOR SHAME. anyway maybe making the frontend compliant with this BS is a good idea for when the internet gets even more dumb.
 
-#### configurable Postgres host port in .env
-In my environment I needed to publish the database on a different host port to avoid clashing with another Postgres container on the same host:
-```yaml
-    ports:
-      - "5433:5432"
-```
-That should be settable in `.env` like the web port is, e.g. `POSTGRES_HOST_PORT=5433`.
-
-Note: the stock `compose.yml` doesn't publish the database port at all, since the app reaches the DB over the internal compose network. So the clash only shows up when you add a mapping, e.g. to connect to the DB from the host. Ideally the port mapping is optional and off by default, and when it's on, both the host port and bind address come from `.env` (`127.0.0.1` by default, so the DB isn't exposed to the network by accident).
-
 ## how to use this mess (DRAFT - not yet complete)
 
 ### clone
@@ -116,6 +106,9 @@ Then edit `.env`. If you skip this, everything falls back to the defaults below.
 | `POSTGRES_USER` | `pingtrace` | database user |
 | `POSTGRES_PASSWORD` | `pingtrace_secret_password` | database password. change it |
 | `POSTGRES_DB` | `pingtrace` | database name |
+| `COMPOSE_FILE` | *(unset)* | set to `compose.yml:compose.db-port.yml` to publish the database on the host (see below) |
+| `POSTGRES_HOST_PORT` | `5432` | host port for the database, when published |
+| `POSTGRES_HOST_BIND` | `127.0.0.1` | host address for the database, when published (`127.0.0.1` = this machine only) |
 | `PINGTRACE_BIND` | `0.0.0.0` | host address the web UI listens on (`127.0.0.1` = this machine only) |
 | `PINGTRACE_PORT` | `8080` | host port the web UI listens on |
 | `PINGTRACE_MAX_HOPS` | `30` | max hops (TTL) mtr will probe |
@@ -127,6 +120,19 @@ Then edit `.env`. If you skip this, everything falls back to the defaults below.
 **Heads up:** the `POSTGRES_*` values only take effect the *first* time the database volume gets created. If you change them later, either change them inside Postgres yourself or wipe the data with `docker compose down -v` (this deletes all your ping history).
 
 `.env` is in `.gitignore`, so your password won't get committed.
+
+#### connecting to the database from the host (optional)
+The database isn't published on the host by default. The app talks to it inside Docker's own network, so it doesn't need a port mapping. If you want to reach it from outside Docker, e.g. with `psql` or a GUI client, turn on the optional `compose.db-port.yml` overlay in `.env`:
+
+```sh
+COMPOSE_FILE=compose.yml:compose.db-port.yml
+POSTGRES_HOST_PORT=5433        # any free port; 5433 avoids clashing with another Postgres on 5432
+POSTGRES_HOST_BIND=127.0.0.1   # this machine only (0.0.0.0 = your whole network)
+```
+
+Then run `docker compose up -d` and connect with e.g. `psql -h 127.0.0.1 -p 5433 -U pingtrace pingtrace`. On Windows, separate the files in `COMPOSE_FILE` with `;` instead of `:`.
+
+If you previously added a `ports:` mapping to the `db` service in `compose.yml` by hand, remove it, or `git pull` may conflict and the two mappings will clash.
 
 ### build
 docker compose up -d
