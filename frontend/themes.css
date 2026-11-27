@@ -25,6 +25,7 @@
   --whisker-color: #e2e8f0;
   --avg-marker: #38bdf8;
   --cur-marker: #facc15;
+  --route-changed: #818cf8; /* hops whose router has changed (tables + graph markers) */
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
@@ -48,6 +49,7 @@
   --whisker-color: #00ff41;
   --avg-marker: #ffffff;
   --cur-marker: #ffff00;
+  --route-changed: #5fafff; /* hops whose router has changed (tables + graph markers) */
   --font-ui: var(--font-mono);
   --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
@@ -71,6 +73,7 @@
   --whisker-color: #eceff4;
   --avg-marker: #88c0d0;
   --cur-marker: #ebcb8b;
+  --route-changed: #b48ead; /* hops whose router has changed (tables + graph markers) */
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
@@ -94,6 +97,7 @@
   --whisker-color: #0f172a;
   --avg-marker: #0284c7;
   --cur-marker: #d97706;
+  --route-changed: #4f46e5; /* hops whose router has changed (tables + graph markers) */
   --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "DejaVu Sans Mono", monospace;
 }
@@ -323,6 +327,22 @@ tr.selected {
 
 .mono {
   font-family: var(--font-mono);
+}
+
+/* Router at this hop has changed at some point since the target was added */
+td.route-changed {
+  color: var(--route-changed);
+  cursor: help;
+}
+
+.noc-route-changed {
+  color: #8fa8ff; /* NOC view is always black, so a fixed color that reads on black */
+  cursor: help;
+}
+
+.route-legend {
+  color: var(--route-changed);
+  font-size: 11px;
 }
 
 .status-up {

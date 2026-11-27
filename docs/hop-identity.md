@@ -1,12 +1,19 @@
 # Hop identity: why graphs can show the wrong router when a path changes
 
-Status: **partly done.** The destination is handled; every other hop is still identified by position. This note records what was observed, why it happens, and the options considered.
+Status: **done.** Option B below is implemented for every hop, plus route-change tracking. This note records what was observed, why it happened, and the options considered.
+
+**Done (2026-11-27, branch `20261127-router-identity`): option B for every hop.**
+- **Identity:** answering hops are identified by router IP; hops that have never answered are identified by position (`pos:<n>`); the destination is `dest`. Table rows and graph series use these keys, so Selectable checkmarks and graphs follow a router when the route moves it. A router that leaves the path keeps its graph, titled "no longer in the path (pinned)".
+- **Unanswered probes:** counted against the router last seen at that position, so per-router loss stays visible and the table keeps showing the IP (with `DROP`) instead of `???`.
+- **Stats and history:** grouped by router (`/summary`, and `/history?by=ip`). The 1-minute rollup was rebuilt to include the router IP.
+- **Route changes:** every change of router at a position is recorded (`route_changes`, kept as long as ping history, and drawn as markers on graphs). There's also a lifetime per-position summary (`hop_route_stats`: number of changes, the last one, routers seen) that drives the colored IPs in the tables. History recorded before this is backfilled once at startup.
+- Option C's useful part is included: positions are still recorded and used for hops that never answer and for attributing drops.
 
 **Done (2026-11-27, branch `20261127-loss-accuracy`):**
 - Each sweep's destination sample is flagged (`ping_samples.is_dest`) when it's recorded. Overview reads the destination series by that flag, so it follows the destination when the route changes length.
 - Truncated mtr reports are filled in. When mtr stops early (e.g. during an outage it reports hops 1–2 plus `3:???`), the missing hops up to the known destination are recorded as drops. The path is only treated as shorter when the destination actually answers at a lower hop. Before this, outages left the destination with no samples at all, so they didn't show as loss, and Overview briefly graphed an intermediate router as if it were the destination.
 
-**Still open:** option B below for intermediate hops and for Selectable's per-hop graphs, which are still grouped by position.
+**Not done:** option D (grouping routers that take turns at one position into a single "logical hop"). If parallel links make some rows noisy, that's the next step.
 
 ## What was observed
 

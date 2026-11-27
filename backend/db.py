@@ -27,6 +27,29 @@ MIGRATIONS = [
     "ALTER TABLE targets ADD COLUMN IF NOT EXISTS protocol VARCHAR(8) NOT NULL DEFAULT 'icmp'",
     # Marks the destination's sample in each sweep. NULL on rows recorded before this column.
     "ALTER TABLE ping_samples ADD COLUMN IF NOT EXISTS is_dest BOOLEAN",
+    # Route changes: one row each time the router answering at a hop position changes.
+    # Kept as long as ping history (retention policy set in _setup_timeseries); used for
+    # the route-change markers on graphs.
+    """CREATE TABLE IF NOT EXISTS route_changes (
+        time TIMESTAMPTZ NOT NULL,
+        target_id INT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+        hop_number INT NOT NULL,
+        old_ip VARCHAR(64),
+        new_ip VARCHAR(64) NOT NULL
+    )""",
+    "SELECT create_hypertable('route_changes', 'time', if_not_exists => TRUE)",
+    "CREATE INDEX IF NOT EXISTS idx_route_changes_target_time ON route_changes (target_id, time DESC)",
+    # Lifetime route-change summary per hop position (never expires): how many changes,
+    # when the last one was, and which routers have answered there. Drives the colored
+    # IPs in the tables.
+    """CREATE TABLE IF NOT EXISTS hop_route_stats (
+        target_id INT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+        hop_number INT NOT NULL,
+        changes INT NOT NULL DEFAULT 0,
+        last_change TIMESTAMPTZ,
+        routers TEXT[] NOT NULL DEFAULT '{}',
+        PRIMARY KEY (target_id, hop_number)
+    )""",
     # Small key/value store for app-wide settings (e.g. the polling kill switch)
     """CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
@@ -94,6 +117,16 @@ async def _setup_timeseries(conn) -> None:
     rollup_exists = await conn.fetchval(
         "SELECT 1 FROM timescaledb_information.continuous_aggregates WHERE view_name = 'ping_samples_1m'"
     )
+    if rollup_exists:
+        # Older versions of the rollup didn't group by router IP; rebuild it if so
+        has_ip = await conn.fetchval(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'ping_samples_1m' AND column_name = 'ip_address'"
+        )
+        if not has_ip:
+            logger.info("Rebuilding 1-minute rollup to include router IPs")
+            await conn.execute("DROP MATERIALIZED VIEW ping_samples_1m")
+            rollup_exists = None
     if not rollup_exists:
         await conn.execute(
             """
@@ -103,6 +136,7 @@ async def _setup_timeseries(conn) -> None:
                 time_bucket(INTERVAL '1 minute', time) AS bucket,
                 target_id,
                 hop_number,
+                ip_address,
                 is_dest,
                 COUNT(*) AS n,
                 SUM(CASE WHEN rtt_ms IS NULL THEN 1 ELSE 0 END) AS drops,
@@ -112,7 +146,7 @@ async def _setup_timeseries(conn) -> None:
                 MIN(rtt_ms) AS rtt_min,
                 MAX(rtt_ms) AS rtt_max
             FROM ping_samples
-            GROUP BY 1, 2, 3, 4
+            GROUP BY 1, 2, 3, 4, 5
             WITH NO DATA
             """
         )
@@ -126,8 +160,68 @@ async def _setup_timeseries(conn) -> None:
         asyncio.get_running_loop().create_task(_backfill_rollup())
     await conn.execute("SELECT remove_retention_policy('ping_samples_1m', if_exists => TRUE)")
     await conn.execute(f"SELECT add_retention_policy('ping_samples_1m', INTERVAL '{days} days')")
+    await conn.execute("SELECT remove_retention_policy('route_changes', if_exists => TRUE)")
+    await conn.execute(f"SELECT add_retention_policy('route_changes', INTERVAL '{days} days')")
     ROLLUP_READY = True
+
+    # One-time: derive route changes from history recorded before they were tracked
+    done = await conn.fetchval("SELECT value FROM app_settings WHERE key = 'route_changes_backfilled'")
+    if done != "true":
+        asyncio.get_running_loop().create_task(_backfill_route_changes())
     logger.info("Time-series ready: retention %s days, compression after 1 day, 1-minute rollup", days)
+
+
+async def _backfill_route_changes() -> None:
+    """Fill route_changes / hop_route_stats from existing ping history, once.
+
+    A route change is a different router answering at a hop position than the previous
+    answer there. Runs in the background; can take a while on a large database.
+    """
+    try:
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            logger.info("Backfilling route changes from existing history...")
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO route_changes (time, target_id, hop_number, old_ip, new_ip)
+                    SELECT time, target_id, hop_number, prev_ip, ip_address
+                    FROM (
+                        SELECT time, target_id, hop_number, ip_address,
+                               LAG(ip_address) OVER (PARTITION BY target_id, hop_number ORDER BY time) AS prev_ip
+                        FROM ping_samples
+                        WHERE ip_address <> '???'
+                    ) x
+                    WHERE prev_ip IS NOT NULL AND prev_ip <> ip_address
+                      AND time < (SELECT COALESCE(MIN(time), 'infinity') FROM route_changes)
+                    """,
+                    timeout=None,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO hop_route_stats (target_id, hop_number, changes, last_change, routers)
+                    SELECT target_id, hop_number, COUNT(*), MAX(time),
+                           (SELECT COALESCE(array_agg(r), '{}') FROM (
+                                SELECT DISTINCT unnest(array_agg(old_ip) || array_agg(new_ip)) AS r LIMIT 16
+                           ) d)
+                    FROM route_changes
+                    GROUP BY target_id, hop_number
+                    ON CONFLICT (target_id, hop_number) DO UPDATE SET
+                        changes = EXCLUDED.changes,
+                        last_change = EXCLUDED.last_change,
+                        routers = EXCLUDED.routers
+                    """,
+                    timeout=None,
+                )
+                await conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('route_changes_backfilled', 'true') "
+                    "ON CONFLICT (key) DO UPDATE SET value = 'true', updated_at = NOW()"
+                )
+            logger.info("Route change backfill complete")
+        finally:
+            await conn.close()
+    except Exception as exc:
+        logger.error("Route change backfill failed (new changes are still tracked): %s", exc)
 
 
 async def _backfill_rollup() -> None:
@@ -215,13 +309,24 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
                 # Fetch existing state to calculate hysteresis transitions
                 prev = await conn.fetchrow(
                     """
-                    SELECT status, consecutive_fails, consecutive_ok, state_changed_at, hostname
+                    SELECT status, consecutive_fails, consecutive_ok, state_changed_at, hostname,
+                           ip_address
                     FROM hop_states
                     WHERE target_id = $1 AND hop_number = $2
                     """,
                     target_id,
                     hop_num,
                 )
+                prev_ip = prev["ip_address"] if prev and prev["ip_address"] != "???" else None
+
+                # Router identity: an unanswered probe is attributed to the router last seen
+                # answering at this position, so per-router loss stays visible and the table
+                # keeps showing its IP (with DROP) instead of flickering to "???". Positions
+                # that have never answered stay "???".
+                if is_drop:
+                    ip_addr = prev_ip or "???"
+                elif prev_ip and prev_ip != ip_addr:
+                    await _record_route_change(conn, now, target_id, hop_num, prev_ip, ip_addr)
 
                 if prev is None:
                     status = "DOWN" if is_drop else "UP"
@@ -234,7 +339,8 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
                     consec_fails = prev["consecutive_fails"]
                     consec_ok = prev["consecutive_ok"]
                     changed_at = prev["state_changed_at"]
-                    hostname = prev["hostname"]
+                    # A different router at this position: the old hostname doesn't apply
+                    hostname = prev["hostname"] if prev["ip_address"] == ip_addr else None
 
                     if is_drop:
                         consec_fails += 1
@@ -260,6 +366,7 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                     ON CONFLICT (target_id, hop_number) DO UPDATE SET
                         ip_address = EXCLUDED.ip_address,
+                        hostname = EXCLUDED.hostname,
                         status = EXCLUDED.status,
                         consecutive_fails = EXCLUDED.consecutive_fails,
                         consecutive_ok = EXCLUDED.consecutive_ok,
@@ -299,6 +406,7 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
                     {
                         "hop_number": hop_num,
                         "ip_address": ip_addr,
+                        "responded": not is_drop,
                         "hostname": hostname,
                         "status": status,
                         "last_rtt_ms": rtt_ms,
@@ -316,6 +424,30 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
                 )
 
     return live_hops
+
+
+async def _record_route_change(conn, now, target_id: int, hop: int, old_ip: str, new_ip: str) -> None:
+    """A different router answered at this hop position than last time."""
+    await conn.execute(
+        "INSERT INTO route_changes (time, target_id, hop_number, old_ip, new_ip) VALUES ($1, $2, $3, $4, $5)",
+        now, target_id, hop, old_ip, new_ip,
+    )
+    await conn.execute(
+        """
+        INSERT INTO hop_route_stats (target_id, hop_number, changes, last_change, routers)
+        VALUES ($1, $2, 1, $3, ARRAY[$4, $5]::text[])
+        ON CONFLICT (target_id, hop_number) DO UPDATE SET
+            changes = hop_route_stats.changes + 1,
+            last_change = EXCLUDED.last_change,
+            -- remember up to 16 distinct routers seen at this position
+            routers = (
+                SELECT COALESCE(array_agg(r), '{}') FROM (
+                    SELECT DISTINCT unnest(hop_route_stats.routers || EXCLUDED.routers) AS r LIMIT 16
+                ) d
+            )
+        """,
+        target_id, hop, now, old_ip, new_ip,
+    )
 
 
 async def _complete_sweep(conn, target_id: int, hubs: list[dict]) -> tuple[list[dict], int]:
