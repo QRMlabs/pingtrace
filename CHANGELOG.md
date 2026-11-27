@@ -12,6 +12,32 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 10:25:01 -0500: Optional, configurable database host port
+
+- **Branch:** `20261127-db-port`
+- **Commit:** `ee6f9f8`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Added
+- **`compose.db-port.yml`**, an optional overlay that publishes the database on the host, for connecting with `psql` or a GUI client from outside Docker.
+  - **Off by default:** the app doesn't need it, since it reaches the database inside Docker's own network.
+  - **Turning it on:** add `COMPOSE_FILE=compose.yml:compose.db-port.yml` to `.env`. Plain `docker compose up -d` keeps working.
+  - **`POSTGRES_HOST_PORT`** (default `5432`): set e.g. `5433` to avoid clashing with another Postgres on the same host.
+  - **`POSTGRES_HOST_BIND`** (default `127.0.0.1`): this machine only, so the database isn't exposed to the network by accident.
+
+### Docs
+- `.env.example`: a commented-out `COMPOSE_FILE` line, plus `POSTGRES_HOST_PORT` and `POSTGRES_HOST_BIND`.
+- README:
+  - Settings table rows for the three new settings.
+  - A new section, "connecting to the database from the host".
+  - The to-do entry is removed.
+
+### Notes
+- If you previously added a `ports:` mapping to the `db` service in `compose.yml` by hand, remove it before pulling. Otherwise `git pull` may conflict and the two mappings will clash.
+- On Windows, separate the files in `COMPOSE_FILE` with `;` instead of `:`.
+
+---
+
 ## 2026-11-27 10:01:22 -0500: Kill switch to stop/resume all polling
 
 - **Branch:** `20261127-kill-switch`
