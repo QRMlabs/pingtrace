@@ -47,8 +47,10 @@ SELECT create_hypertable('ping_samples', 'time', if_not_exists => TRUE);
 CREATE INDEX IF NOT EXISTS idx_ping_samples_target_hop_time 
     ON ping_samples (target_id, hop_number, time DESC);
 
--- Automatically drop raw samples older than 30 days so homelab disks never fill up
-SELECT add_retention_policy('ping_samples', INTERVAL '30 days', if_not_exists => TRUE);
+-- Automatically drop raw samples older than 90 days so homelab disks never fill up.
+-- (The app re-applies this at startup from PINGTRACE_RETENTION_DAYS, and also sets up
+-- compression and a 1-minute rollup; see backend/db.py _setup_timeseries.)
+SELECT add_retention_policy('ping_samples', INTERVAL '90 days', if_not_exists => TRUE);
 
 -- Seed one default target so the app has immediate data when we build the worker
 INSERT INTO targets (host, alias, interval_sec, warn_ms, bad_ms)

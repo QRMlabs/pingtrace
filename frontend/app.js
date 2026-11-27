@@ -1,7 +1,10 @@
 let targets = [];
 let activeTargetId = null;
 let currentView = "split";
-let windowMinutes = 15;
+// Time range shown everywhere: a live window ending now ({mode:"live", minutes}) or a
+// fixed absolute range ({mode:"absolute", start, end} in epoch seconds), which is static.
+let range = { mode: "live", minutes: 15 };
+let retentionDays = 90;
 // Graph selections per target: targetId -> Set of hop numbers. A target that isn't in the
 // map has never been viewed, so it gets the default (destination hop only) on first view.
 const hopSelections = new Map();
@@ -20,6 +23,55 @@ function selectedHopsFor(targetId) {
 
 function targetLabel(t) {
   return t.alias ? `${t.alias} (${t.host})` : t.host;
+}
+
+// --- Time range helpers ---
+const isAbsolute = () => range.mode === "absolute";
+
+function rangeQuery() {
+  return isAbsolute()
+    ? `start=${range.start}&end=${range.end}`
+    : `window_minutes=${range.minutes}`;
+}
+
+function humanMinutes(minutes) {
+  const units = [
+    [525600, "year"], [43200, "month"], [10080, "week"], [1440, "day"], [60, "hour"], [1, "minute"],
+  ];
+  for (const [size, name] of units) {
+    // "7 days" reads better than "1 week"; use weeks from 2 weeks up
+    if (size === 10080 && minutes < 20160) continue;
+    if (minutes >= size && minutes % size === 0) {
+      const n = minutes / size;
+      return `${n} ${name}${n === 1 ? "" : "s"}`;
+    }
+  }
+  return `${minutes} minutes`;
+}
+
+const pad2 = (n) => String(n).padStart(2, "0");
+function formatLocal(epochSec, withSeconds = true) {
+  const d = new Date(epochSec * 1000);
+  const base = `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return withSeconds ? `${base}:${pad2(d.getSeconds())}` : base;
+}
+
+// Parse "YYYY/MM/DD HH:MM[:SS]" (also accepts - separators or a T) as local time
+function parseLocal(text) {
+  const m = text.trim().match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const [y, mo, d, h, mi, sec] = m.slice(1).map((v) => Number(v || 0));
+  const date = new Date(y, mo - 1, d, h, mi, sec);
+  // Reject impossible dates (e.g. 2026/02/31) that JS would silently roll over
+  if (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d) return null;
+  if (h > 23 || mi > 59 || sec > 59) return null;
+  return Math.floor(date.getTime() / 1000);
+}
+
+// Short label for graph headers and NOC ("15m", "last 3 weeks", "11/20 08:00 → 11/21 08:00")
+function rangeLabel() {
+  if (isAbsolute()) return `${formatLocal(range.start, false)} → ${formatLocal(range.end, false)}`;
+  return range.minutes < 60 ? `last ${range.minutes}m` : `last ${humanMinutes(range.minutes)}`;
 }
 
 // --- Request helpers ---
@@ -152,11 +204,102 @@ document.getElementById("intervalSelect").addEventListener("change", async (e) =
   }
 });
 
-document.getElementById("windowSelect").addEventListener("change", async (e) => {
-  windowMinutes = Number(e.target.value);
+// Range picker: presets apply directly; Custom…/Absolute… open a dialog. Applied custom
+// and absolute ranges show as their own entry in the dropdown.
+let lastRangeSelectValue = "15";
+
+function applyRange(newRange) {
+  range = newRange;
   overviewCache.clear();
+  if (isAbsolute()) lastSweepAt.clear(); // nothing is live while a fixed range is shown
   refreshCurrentView();
+}
+
+function showAppliedRangeOption(label) {
+  const opt = $("appliedRangeOption");
+  opt.textContent = label;
+  opt.hidden = false;
+  $("windowSelect").value = "applied";
+  lastRangeSelectValue = "applied";
+}
+
+$("windowSelect").addEventListener("change", (e) => {
+  const value = e.target.value;
+  if (value === "custom") return openCustomRangeDialog();
+  if (value === "absolute") return openAbsoluteRangeDialog();
+  if (value === "applied") return;
+  $("appliedRangeOption").hidden = true;
+  lastRangeSelectValue = value;
+  applyRange({ mode: "live", minutes: Number(value) });
 });
+
+function retentionWarning(oldestEpochSec) {
+  const keptFrom = Date.now() / 1000 - retentionDays * 86400;
+  return oldestEpochSec < keptFrom
+    ? `Only the last ${retentionDays} days are kept, so the older part of this range will be empty.`
+    : "";
+}
+
+function openCustomRangeDialog() {
+  const dlg = $("customRangeDialog");
+  const update = () => {
+    const minutes = Number($("customAmount").value) * Number($("customUnit").value);
+    $("customWarning").textContent = minutes > 0 ? retentionWarning(Date.now() / 1000 - minutes * 60) : "";
+  };
+  $("customAmount").oninput = update;
+  $("customUnit").onchange = update;
+  update();
+  dlg.onclose = () => {
+    const amount = Math.floor(Number($("customAmount").value));
+    if (dlg.returnValue === "apply" && amount >= 1) {
+      const minutes = amount * Number($("customUnit").value);
+      showAppliedRangeOption(`Last ${humanMinutes(minutes)}`);
+      applyRange({ mode: "live", minutes });
+    } else {
+      $("windowSelect").value = lastRangeSelectValue; // cancelled: put the picker back
+    }
+  };
+  dlg.returnValue = "";
+  dlg.showModal();
+}
+
+function openAbsoluteRangeDialog() {
+  const dlg = $("absoluteRangeDialog");
+  const now = Math.floor(Date.now() / 1000);
+  // Prefill: the currently shown range, or the last hour
+  const [s0, e0] = isAbsolute() ? [range.start, range.end] : [now - 3600, now];
+  $("absStart").value = formatLocal(s0);
+  $("absEnd").value = formatLocal(e0);
+
+  const validate = () => {
+    const start = parseLocal($("absStart").value);
+    const end = parseLocal($("absEnd").value);
+    const warn = $("absWarning");
+    let error = "";
+    if (start == null) error = "Start isn't a valid YYYY/MM/DD HH:MM:SS time.";
+    else if (end == null) error = "End isn't a valid YYYY/MM/DD HH:MM:SS time.";
+    else if (end <= start) error = "End must be after start.";
+    warn.classList.toggle("error", !!error);
+    warn.textContent = error || retentionWarning(start);
+    $("absApply").disabled = !!error;
+    return error ? null : { start, end };
+  };
+  $("absStart").oninput = validate;
+  $("absEnd").oninput = validate;
+  validate();
+
+  dlg.onclose = () => {
+    const parsed = validate();
+    if (dlg.returnValue === "apply" && parsed) {
+      showAppliedRangeOption(`${formatLocal(parsed.start, false)} → ${formatLocal(parsed.end, false)}`);
+      applyRange({ mode: "absolute", ...parsed });
+    } else {
+      $("windowSelect").value = lastRangeSelectValue;
+    }
+  };
+  dlg.returnValue = "";
+  dlg.showModal();
+}
 
 document.getElementById("addTargetBtn").addEventListener("click", async () => {
   const host = document.getElementById("newHostInput").value.trim();
@@ -258,7 +401,7 @@ async function refreshSummaryNow() {
   if (currentView === "compact" && targets.length > 0) {
     const summaries = await Promise.all(
       targets.map((t) =>
-        apiFetch(`/api/targets/${t.id}/summary?window_minutes=${windowMinutes}`).then((r) => (r.ok ? r.json() : null))
+        apiFetch(`/api/targets/${t.id}/summary?${rangeQuery()}`).then((r) => (r.ok ? r.json() : null))
       )
     );
 
@@ -334,7 +477,7 @@ async function refreshSummaryNow() {
 
   // Selectable view: single active target table with multi-select checkboxes
   const targetId = activeTargetId;
-  const res = await apiFetch(`/api/targets/${targetId}/summary?window_minutes=${windowMinutes}`);
+  const res = await apiFetch(`/api/targets/${targetId}/summary?${rangeQuery()}`);
   if (!res.ok) return;
   const data = await res.json();
 
@@ -387,17 +530,27 @@ document.getElementById("selectAllHops").addEventListener("change", (e) => {
 
 // --- Render Stacked Canvas Charts (Overview & Selectable) ---
 
-function getTickStepSeconds(winMinutes) {
-  if (winMinutes <= 5) return 30;        // Every 30s (12:36:00, 12:36:30)
-  if (winMinutes <= 15) return 120;      // Every 2m  (12:36:00, 12:38:00)
-  if (winMinutes <= 60) return 600;      // Every 10m (12:30:00, 12:40:00)
-  if (winMinutes <= 360) return 3600;    // Every 1h  (12:00, 13:00)
-  return 14400;                          // Every 4h  (08:00, 12:00)
+// Tick spacing for the time axis: the smallest round step giving at most ~10 ticks
+const TICK_STEPS_SEC = [30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200,
+  86400, 172800, 604800, 1209600, 2592000, 7776000, 31536000];
+function getTickStepSeconds(spanSec) {
+  return TICK_STEPS_SEC.find((s) => spanSec / s <= 10) || TICK_STEPS_SEC.at(-1);
 }
 
-// asOf: server-clock time (epoch seconds) the data was fetched. The X-axis ends there, so a
-// graph only moves when new data arrives, never on redraws (resize, theme change, etc.).
-function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT, asOf = null) {
+function tickLabel(epochSec, spanSec, stepSec) {
+  const d = new Date(epochSec * 1000);
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const md = `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
+  if (spanSec <= 3600) return `${hm}:${pad2(d.getSeconds())}`;
+  if (spanSec <= 36 * 3600) return hm;
+  if (spanSec > 400 * 86400) return `${d.getFullYear()}/${md}`;
+  return stepSec >= 86400 ? md : `${md} ${hm}`;
+}
+
+// view: {start, end} in epoch seconds, as returned with the data. For live ranges end is the
+// server time the data was fetched, so a graph only moves when new data arrives, never on
+// redraws (resize, theme change, etc.). Absolute ranges are fixed.
+function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT, view = null) {
   const dpr = window.devicePixelRatio || 1;
   // Fit the card's content box (clientWidth includes padding)
   const parentStyle = getComputedStyle(canvas.parentElement);
@@ -430,10 +583,10 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   const validRtts = rtts.filter((v) => v !== null);
   const maxRtt = Math.max(validRtts.length ? Math.max(...validRtts) * 1.2 : 50, (target?.warn_ms || 100) * 1.2, 10);
 
-  // X-axis covers [asOf - window, asOf]
-  const nowSec = asOf ?? Date.now() / 1000 - serverClockOffsetSec;
-  const windowSec = windowMinutes * 60;
-  const startSec = nowSec - windowSec;
+  // X-axis covers [view.start, view.end]
+  const nowSec = view?.end ?? Date.now() / 1000 - serverClockOffsetSec;
+  const startSec = view?.start ?? nowSec - 900;
+  const windowSec = nowSec - startSec;
 
   const xForTime = (t) => padL + ((t - startSec) / windowSec) * plotW;
   const yForMs = (ms) => padT + plotH - (Math.min(ms, maxRtt) / maxRtt) * plotH;
@@ -476,8 +629,10 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   ctx.fillText("0%", padL + plotW + 6, padT + plotH);
 
   // Evenly aligned X-axis timestamps & vertical marker lines
-  const stepSec = getTickStepSeconds(windowMinutes);
-  const firstTick = Math.ceil(startSec / stepSec) * stepSec;
+  const stepSec = getTickStepSeconds(windowSec);
+  // Align ticks to local time (so day ticks land on local midnight, hours on the hour)
+  const tzOffsetSec = -new Date(startSec * 1000).getTimezoneOffset() * 60;
+  const firstTick = Math.ceil((startSec + tzOffsetSec) / stepSec) * stepSec - tzOffsetSec;
   ctx.textAlign = "center";
   for (let tick = firstTick; tick <= nowSec; tick += stepSec) {
     const x = xForTime(tick);
@@ -495,10 +650,7 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
     ctx.restore();
 
     // Timestamp label
-    const d = new Date(tick * 1000);
-    const label = windowMinutes <= 60
-      ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
-      : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+    const label = tickLabel(tick, windowSec, stepSec);
     ctx.fillStyle = textColor;
     ctx.fillText(label, x, height - 6);
   }
@@ -574,11 +726,12 @@ function redrawCharts() {
   const height = chartCanvasHeight(cards);
   cards.forEach((card) => {
     const c = card._chart;
-    if (c) drawHopCanvas(card.querySelector("canvas"), c.series, c.target, height, c.asOf);
+    if (c) drawHopCanvas(card.querySelector("canvas"), c.series, c.target, height, c.view);
   });
 }
 
-// Create/update/remove graph cards to match `items` ({key, title, series, target, asOf, onClick}),
+// Create/update/remove graph cards to match `items`
+// ({key, title, series, target, view, onClick, popout}),
 // reusing existing cards so the page doesn't flicker on every live update.
 function renderChartCards(items) {
   const container = $("chartsContainer");
@@ -596,17 +749,27 @@ function renderChartCards(items) {
       card.innerHTML = `
         <div class="chart-card-header">
           <strong class="chart-title"></strong>
-          <span class="chart-window-label"></span>
+          <span class="chart-meta">
+            <span class="chart-window-label"></span>
+            ${item.popout ? `<button class="popout-btn" title="Pop out this graph into its own window">⧉</button>` : ""}
+          </span>
         </div>
         <canvas></canvas>
       `;
+      const popBtn = card.querySelector(".popout-btn");
+      if (popBtn) {
+        popBtn.addEventListener("click", (e) => {
+          e.stopPropagation(); // don't trigger the card's own click
+          openPopout(card._chart);
+        });
+      }
       if (item.onClick) {
         card.classList.add("clickable");
         card.addEventListener("click", () => card._chart?.onClick?.());
       }
     }
     card.querySelector(".chart-title").textContent = item.title;
-    card.querySelector(".chart-window-label").textContent = `Window: ${windowMinutes}m`;
+    card.querySelector(".chart-window-label").textContent = isAbsolute() ? rangeLabel() : `Window: ${rangeLabel()}`;
     card._chart = item;
     container.appendChild(card); // (re)append keeps cards in the requested order
   });
@@ -631,6 +794,7 @@ function noteServerTime(hist) {
 }
 
 async function refreshChartsNow() {
+  if (currentView === "popout") return refreshPopoutNow();
   if (currentView === "overview") return refreshOverviewNow();
   if (currentView !== "split" || !activeTargetId) return;
   const emptyMsg = $("chartsEmptyMsg");
@@ -647,7 +811,7 @@ async function refreshChartsNow() {
   emptyMsg.classList.add("hidden");
 
   const res = await apiFetch(
-    `/api/targets/${targetId}/history?window_minutes=${windowMinutes}&max_points=${chartPlotPoints()}`
+    `/api/targets/${targetId}/history?${rangeQuery()}&max_points=${chartPlotPoints()}`
   );
   if (!res.ok) return;
   const hist = await res.json();
@@ -664,7 +828,8 @@ async function refreshChartsNow() {
       title: `Hop #${hopNum} — Latency (ms) & Packet Loss (%)`,
       series: withBucket(hist.hops[hopNum], hist),
       target,
-      asOf: hist.server_time,
+      view: { start: hist.range_start, end: hist.range_end },
+      popout: { target: targetId, series: String(hopNum) },
     }));
   renderChartCards(items);
 }
@@ -672,7 +837,7 @@ async function refreshChartsNow() {
 // Overview: one large graph per target, destination hop only. Click a graph to open
 // that target in Selectable. Each target's graph is fetched (and moves) only when that
 // target delivers a new sweep, so every graph follows its own polling interval.
-const overviewCache = new Map(); // targetId -> { series, destHop, asOf }
+const overviewCache = new Map(); // targetId -> { series, destHop, view }
 const overviewFetchers = new Map(); // targetId -> coalesced fetch function
 
 function overviewFetcher(targetId) {
@@ -681,7 +846,7 @@ function overviewFetcher(targetId) {
       targetId,
       coalesce(async function fetchOverviewTarget() {
         const res = await apiFetch(
-          `/api/targets/${targetId}/history?window_minutes=${windowMinutes}&dest_only=true` +
+          `/api/targets/${targetId}/history?${rangeQuery()}&dest_only=true` +
             `&max_points=${chartPlotPoints()}`
         );
         if (!res.ok) return;
@@ -693,7 +858,7 @@ function overviewFetcher(targetId) {
         overviewCache.set(targetId, {
           series: withBucket(series, hist),
           destHop: series ? hist.dest_hop : null,
-          asOf: hist.server_time,
+          view: { start: hist.range_start, end: hist.range_end },
         });
         if (currentView === "overview") renderOverview();
       })
@@ -714,7 +879,8 @@ function renderOverview() {
         : `◉ ${targetLabel(t)} — waiting for data…`,
       series: hasData ? cached.series : emptySeries,
       target: t,
-      asOf: cached ? cached.asOf : null,
+      view: cached ? cached.view : null,
+      popout: { target: t.id, series: "dest" },
       onClick: () => {
         activeTargetId = t.id;
         $("targetSelect").value = t.id;
@@ -741,6 +907,41 @@ async function refreshOverviewNow() {
 }
 
 const refreshCharts = coalesce(refreshChartsNow);
+
+// --- Pop-out graphs ---
+// Opens one graph in its own window: /?popout=1&target=ID&series=dest|<hop>&<range>.
+// It stays live (follows its target's updates) for live ranges, static for absolute ones.
+function openPopout(chart) {
+  if (!chart || !chart.popout) return;
+  const params = new URLSearchParams(rangeQuery());
+  params.set("popout", "1");
+  params.set("target", chart.popout.target);
+  params.set("series", chart.popout.series);
+  window.open(`/?${params}`, `pingtrace-popout-${chart.key}`, "width=1100,height=360");
+}
+
+async function refreshPopoutNow() {
+  $("chartsEmptyMsg").classList.add("hidden");
+  const { target: targetId, series: which } = POPOUT;
+  const target = targets.find((t) => t.id === targetId);
+  const isDest = which === "dest";
+  const res = await apiFetch(
+    `/api/targets/${targetId}/history?${rangeQuery()}&max_points=${chartPlotPoints()}` +
+      (isDest ? "&dest_only=true" : "")
+  );
+  if (!res.ok) return;
+  const hist = await res.json();
+  noteServerTime(hist);
+  const series = hist.hops[isDest ? "0" : which] || { timestamps: [], rtt: [], pl: [] };
+  const name = target ? targetLabel(target) : `target ${targetId}`;
+  const title = isDest
+    ? `◉ ${name} — destination${hist.dest_hop ? ` (hop ${hist.dest_hop})` : ""}`
+    : `◉ ${name} — hop #${which}`;
+  document.title = `${title} · PingTrace`;
+  renderChartCards([
+    { key: "popout", title, series: withBucket(series, hist), target, view: { start: hist.range_start, end: hist.range_end } },
+  ]);
+}
 
 // --- Auto-scale toggle (remembered across reloads) ---
 $("autoScaleCharts").checked = localStorage.getItem(AUTO_SCALE_KEY) === "1";
@@ -879,7 +1080,7 @@ async function refreshTerminalViewNow() {
   await Promise.all(
     targetIds.map(async (tid) => {
       // Sparklines are only ~24 chars wide, so ask the server for a pre-bucketed, small series
-      const hRes = await apiFetch(`/api/targets/${tid}/history?window_minutes=${windowMinutes}&max_points=96`);
+      const hRes = await apiFetch(`/api/targets/${tid}/history?${rangeQuery()}&max_points=96`);
       if (hRes.ok) {
         const hJson = await hRes.json();
         histories[tid] = hJson.hops || {};
@@ -909,7 +1110,7 @@ async function refreshTerminalViewNow() {
       <td>${timeStr}</td>
       <td>${sinceStr}</td>
       <td style="letter-spacing:1px">${destSpark}</td>
-      <td style="color:#555">[TARGET · ${windowMinutes}m]</td>
+      <td style="color:#555">[TARGET · ${rangeLabel()}]</td>
     `;
     tbody.appendChild(parentTr);
 
@@ -953,7 +1154,9 @@ let lastSocketMsgAt = 0;
 const SOCKET_STALE_MS = 30000; // server heartbeats every 10s; 30s of silence = dead socket
 
 function refreshCurrentView() {
-  if (currentView === "terminal") {
+  if (currentView === "popout") {
+    refreshCharts();
+  } else if (currentView === "terminal") {
     refreshTerminalView();
   } else if (currentView === "overview") {
     refreshCharts();
@@ -978,8 +1181,12 @@ function connectWebSocket() {
     lastSocketMsgAt = Date.now();
     const msg = JSON.parse(event.data);
     if (msg.type === "sweep") {
+      // A fixed (absolute) range is static: ignore live updates entirely
+      if (isAbsolute()) return;
       lastSweepAt.set(msg.target_id, Date.now());
-      if (currentView === "terminal") {
+      if (currentView === "popout") {
+        if (msg.target_id === activeTargetId) refreshCharts();
+      } else if (currentView === "terminal") {
         refreshTerminalView();
       } else if (currentView === "overview") {
         overviewFetcher(msg.target_id)();
@@ -1031,7 +1238,9 @@ function tickUpdateIndicator() {
   const target = targets.find((t) => t.id === activeTargetId);
 
   let text;
-  if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
+  if (isAbsolute()) {
+    text = "— fixed range, not live";
+  } else if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
     text = `${spin} reconnecting`;
   } else if (!target) {
     text = "—";
@@ -1058,6 +1267,36 @@ function tickUpdateIndicator() {
 }
 setInterval(tickUpdateIndicator, 150);
 
-setView(currentView);
+// Pop-out window? (opened from a graph's ⧉ button)
+const popoutParams = new URLSearchParams(location.search);
+const POPOUT =
+  popoutParams.get("popout") === "1"
+    ? { target: Number(popoutParams.get("target")), series: popoutParams.get("series") || "dest" }
+    : null;
+
+if (POPOUT) {
+  if (popoutParams.has("start") && popoutParams.has("end")) {
+    range = { mode: "absolute", start: Number(popoutParams.get("start")), end: Number(popoutParams.get("end")) };
+  } else {
+    range = { mode: "live", minutes: Number(popoutParams.get("window_minutes")) || 15 };
+  }
+  activeTargetId = POPOUT.target; // the countdown follows this graph's target
+  currentView = "popout";
+  document.body.classList.add("popout");
+  $("standardWorkspace").classList.remove("hidden");
+  $("chartsPanel").classList.add("fill");
+  $("chartsPanel").classList.remove("hidden");
+  $("autoScaleCharts").checked = true; // fill the window (not saved as a preference)
+} else {
+  setView(currentView);
+}
+
+apiFetch("/api/config")
+  .then((r) => (r.ok ? r.json() : null))
+  .then((cfg) => {
+    if (cfg) retentionDays = cfg.retention_days;
+  })
+  .catch(() => {});
+
 loadTargets();
 connectWebSocket();

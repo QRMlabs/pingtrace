@@ -128,6 +128,7 @@ Then edit `.env`. If you skip this, everything falls back to the defaults below.
 | `PINGTRACE_MAX_HOPS` | `30` | max hops (TTL) mtr will probe |
 | `PINGTRACE_MTR_TIMEOUT` | `10` | seconds before a stuck mtr run gets killed |
 | `PINGTRACE_DB_POOL_SIZE` | `10` | max database connections the app opens |
+| `PINGTRACE_RETENTION_DAYS` | `90` | days of ping history to keep (minimum 7). Data older than a day is compressed automatically |
 | `COMPOSE_PROJECT_NAME` | `pingtrace` | prefix for container names (`pingtrace-db`, `pingtrace-app`) |
 
 **Heads up:** the `POSTGRES_*` values only take effect the *first* time the database volume gets created. If you change them later, either change them inside Postgres yourself or wipe the data with `docker compose down -v` (this deletes all your ping history).

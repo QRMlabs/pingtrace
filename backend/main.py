@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
@@ -189,17 +190,73 @@ async def delete_target(target_id: int):
     return {"deleted": target_id}
 
 
+# --- Time ranges -------------------------------------------------------------------
+# Every stats/graph endpoint takes either a live window (window_minutes, ending now) or an
+# absolute range (start & end, epoch seconds). Long spans read from the 1-minute rollup.
+
+# Bucket sizes (seconds) graphs snap to
+NICE_BUCKETS_SEC = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200,
+                    10800, 21600, 43200, 86400, 172800, 604800]
+MAX_WINDOW_MINUTES = 60 * 24 * 366 * 5  # 5 years; anything older than retention is just empty
+# Use the rollup for stats when the span is at least this long (raw scans get heavy)
+ROLLUP_STATS_MIN_SEC = 3600
+
+
+def resolve_range(window_minutes: float, start: float | None, end: float | None) -> tuple[datetime, datetime]:
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise HTTPException(status_code=400, detail="Give both start and end (epoch seconds)")
+        if end <= start:
+            raise HTTPException(status_code=400, detail="end must be after start")
+        return (datetime.fromtimestamp(start, timezone.utc), datetime.fromtimestamp(end, timezone.utc))
+    if not (0 < window_minutes <= MAX_WINDOW_MINUTES):
+        raise HTTPException(status_code=400, detail="window_minutes out of range")
+    end_dt = datetime.now(timezone.utc)
+    return end_dt - timedelta(minutes=window_minutes), end_dt
+
+
+def pick_bucket_sec(span_sec: float, max_points: int | None) -> float:
+    """Bucket size for a graph: about max_points buckets across the span (the graphs send
+    their pixel width), otherwise about 1500, never finer than 0.5s."""
+    points = max_points if max_points and max_points > 0 else 1500
+    wanted = max(0.5, span_sec / points)
+    return next((b for b in NICE_BUCKETS_SEC if b >= wanted), math.ceil(wanted))
+
+
+@app.get("/api/config")
+async def get_config():
+    return {"retention_days": db.RETENTION_DAYS}
+
+
 @app.get("/api/targets/{target_id}/summary")
-async def get_target_summary(target_id: int, window_minutes: int = 15):
-    """Returns live hop states merged with rolling Min/Avg/Max/Jitter/PL% stats."""
+async def get_target_summary(
+    target_id: int, window_minutes: float = 15, start: float | None = None, end: float | None = None
+):
+    """Current hop states merged with Min/Avg/Max/Jitter/PL% stats over the range."""
     p = await db.init_pool()
     target = await p.fetchrow("SELECT * FROM targets WHERE id = $1", target_id)
     if not target:
         raise HTTPException(status_code=404, detail="Target not found")
+    start_dt, end_dt = resolve_range(window_minutes, start, end)
+    use_rollup = db.ROLLUP_READY and (end_dt - start_dt).total_seconds() >= ROLLUP_STATS_MIN_SEC
 
-    rows = await p.fetch(
-        """
-        WITH stats AS (
+    if use_rollup:
+        # Same stats from per-minute sums; jitter = sample std dev from sum & sum of squares
+        stats_sql = """
+            SELECT
+                hop_number,
+                MIN(rtt_min) AS min_ms,
+                SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0) AS avg_ms,
+                MAX(rtt_max) AS max_ms,
+                COALESCE(SQRT(GREATEST(
+                    (SUM(rtt_sumsq) - SUM(rtt_sum) * SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0))
+                    / NULLIF(SUM(rtt_n) - 1, 0), 0)), 0) AS jitter_ms,
+                (SUM(drops)::float / GREATEST(SUM(n), 1)) * 100.0 AS pl_pct
+            FROM ping_samples_1m
+            WHERE target_id = $1 AND bucket >= $2 AND bucket < $3
+            GROUP BY hop_number"""
+    else:
+        stats_sql = """
             SELECT
                 hop_number,
                 MIN(rtt_ms) AS min_ms,
@@ -208,10 +265,12 @@ async def get_target_summary(target_id: int, window_minutes: int = 15):
                 COALESCE(STDDEV(rtt_ms), 0) AS jitter_ms,
                 (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
             FROM ping_samples
-            WHERE target_id = $1
-              AND time >= NOW() - ($2 || ' minutes')::interval
-            GROUP BY hop_number
-        )
+            WHERE target_id = $1 AND time >= $2 AND time < $3
+            GROUP BY hop_number"""
+
+    rows = await p.fetch(
+        f"""
+        WITH stats AS ({stats_sql})
         SELECT
             hs.hop_number,
             hs.ip_address,
@@ -231,7 +290,8 @@ async def get_target_summary(target_id: int, window_minutes: int = 15):
         ORDER BY hs.hop_number ASC
         """,
         target_id,
-        str(window_minutes),
+        start_dt,
+        end_dt,
     )
 
     hops = []
@@ -269,78 +329,84 @@ async def get_all_states():
     return results
 
 
-# Bucket sizes (seconds) the history endpoint snaps to when sizing by max_points
-NICE_BUCKETS_SEC = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400]
-
-
 @app.get("/api/targets/{target_id}/history")
 async def get_target_history(
-    target_id: int, window_minutes: int = 15, max_points: int | None = None, dest_only: bool = False
+    target_id: int,
+    window_minutes: float = 15,
+    start: float | None = None,
+    end: float | None = None,
+    max_points: int | None = None,
+    dest_only: bool = False,
 ):
-    """Returns time-series samples grouped by hop for stacked charts / sparklines.
+    """Time-series samples grouped by hop, for graphs and sparklines.
 
-    max_points caps the number of buckets per hop (e.g. the terminal sparklines only need ~100),
-    which keeps the payload and query cost small regardless of how much data is in the window.
-    dest_only limits the result to the destination (last) hop, used by the Overview graphs.
+    Range: a live window (window_minutes ending now) or an absolute start/end (epoch sec).
+    max_points caps buckets per hop (graphs pass their pixel width, sparklines ~100).
+    dest_only returns just the destination's samples as one series under key 0, plus
+    dest_hop = where the destination is right now.
+    Buckets of a minute or more are read from the 1-minute rollup.
     """
     p = await db.init_pool()
-    # Dynamically bucket data if viewing > 60 minutes so charts stay snappy
-    bucket_sec = 0.5 if window_minutes <= 15 else (1 if window_minutes <= 60 else (10 if window_minutes <= 360 else 60))
-    if max_points and max_points > 0:
-        # Pick a bucket so the series has at most ~max_points points. The graphs pass their
-        # plot width in pixels, so each pixel column shows the real share of probes lost in
-        # that slice of time (instead of single 1-sample drops drawn as full-height bars).
-        wanted = window_minutes * 60 / max_points
-        bucket_sec = next((b for b in NICE_BUCKETS_SEC if b >= wanted), math.ceil(wanted))
+    start_dt, end_dt = resolve_range(window_minutes, start, end)
+    span_sec = (end_dt - start_dt).total_seconds()
+    bucket_sec = pick_bucket_sec(span_sec, max_points)
 
-    rows = await p.fetch(
-        """
-        SELECT
-            time_bucket(($1 || ' seconds')::interval, time) AS bucket,
-            -- dest_only: one series, even if the route moved the destination between hops
-            CASE WHEN $4::boolean THEN 0 ELSE hop_number END AS hop_number,
-            AVG(rtt_ms) AS rtt_ms,
-            (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
-        FROM ping_samples
-        WHERE target_id = $2
-          AND time >= NOW() - ($3 || ' minutes')::interval
-          AND (
-              NOT $4::boolean
-              -- destination samples are flagged when recorded, wherever the path put them
+    # Destination filter: flagged samples, or (rows from before the flag existed) the
+    # current last hop
+    dest_filter = """(
+              NOT $5::boolean
               OR is_dest
-              -- rows from before the flag existed: fall back to the current last hop
               OR (is_dest IS NULL AND hop_number = (
                   SELECT MAX(hop_number) FROM hop_states WHERE target_id = $2
               ))
-          )
+          )"""
+    if db.ROLLUP_READY and bucket_sec >= 60:
+        sql = f"""
+        SELECT
+            time_bucket(($1 || ' seconds')::interval, bucket) AS b,
+            CASE WHEN $5::boolean THEN 0 ELSE hop_number END AS hop,
+            SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0) AS rtt_ms,
+            (SUM(drops)::float / GREATEST(SUM(n), 1)) * 100.0 AS pl_pct
+        FROM ping_samples_1m
+        WHERE target_id = $2 AND bucket >= $3 AND bucket < $4 AND {dest_filter}
         GROUP BY 1, 2
-        ORDER BY 1 ASC, 2 ASC
-        """,
-        str(bucket_sec),
-        target_id,
-        str(window_minutes),
-        dest_only,
-    )
+        ORDER BY 1, 2
+        """
+    else:
+        sql = f"""
+        SELECT
+            time_bucket(($1 || ' seconds')::interval, time) AS b,
+            -- dest_only: one series, even if the route moved the destination between hops
+            CASE WHEN $5::boolean THEN 0 ELSE hop_number END AS hop,
+            AVG(rtt_ms) AS rtt_ms,
+            (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
+        FROM ping_samples
+        WHERE target_id = $2 AND time >= $3 AND time < $4 AND {dest_filter}
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+        """
+    rows = await p.fetch(sql, str(bucket_sec), target_id, start_dt, end_dt, dest_only)
 
     by_hop: dict[int, dict] = {}
     for r in rows:
-        h = r["hop_number"]
+        h = r["hop"]
         if h not in by_hop:
             by_hop[h] = {"timestamps": [], "rtt": [], "pl": []}
-        by_hop[h]["timestamps"].append(round(r["bucket"].timestamp(), 2))
+        by_hop[h]["timestamps"].append(round(r["b"].timestamp(), 2))
         by_hop[h]["rtt"].append(round(r["rtt_ms"], 2) if r["rtt_ms"] is not None else None)
         by_hop[h]["pl"].append(round(r["pl_pct"], 1))
 
-    # server_time lets the browser anchor the chart X-axis to the server's clock, so a skewed
-    # container/VM clock (e.g. podman machine after laptop sleep) can't push all data off-chart.
     body = {
         "target_id": target_id,
+        # server_time lets the browser anchor live graphs to the server's clock, so a skewed
+        # container/VM clock (e.g. podman machine after laptop sleep) can't push data off-chart
         "server_time": time.time(),
+        "range_start": start_dt.timestamp(),
+        "range_end": end_dt.timestamp(),
         "bucket_sec": bucket_sec,
         "hops": by_hop,
     }
     if dest_only:
-        # Series is returned under key 0; report where the destination currently is
         body["dest_hop"] = await p.fetchval(
             "SELECT MAX(hop_number) FROM hop_states WHERE target_id = $1", target_id
         )
