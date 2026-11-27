@@ -56,6 +56,8 @@ It put something working (testing in the CLI with mtr parsed-output) in my termi
 #### sampling time and graphing time
 The very first thing I had an issue with was that I wanted sub-second polling options. Not like "pingflood tool" level but .5s (at least for now). MTR could do that, but the graph wasn't updating. We tweaked lots of things, including MTR and it putting data into the db, and finally we have something close to real-time at the .5s polling rate. Right now anything less than that with a ton of hops takes "longer than .5s to complete, store, and iterate on" so the visualizer graphs kinda don't show the data right away, but that's something we can fix later. 1s seems nice. 5s and later are EXACTLY what I wanted to be able to point this tool at a group of targets and see if there is loss over an hour or five. 
 
+**Update:** fixed. It turned out every target was really updating about every 5 seconds whatever its interval, because each `mtr` run waited out a 5-second grace period. 0.5s and 1s now really update at 0.5s and 1s. See "Implemented changes / fixes" below.
+
 #### all hops weren't being traced
 This seems to happen on my mac using podman, but not under linux/docker. so it's probably one of those things that when I ask someone else about all they can say is "well there's your problem - macs suck." so. I guess that's that, eh?  Seriously I did end up changing how mtr polls and made some permissions changes in the container to facilitate it, but I guess there are real limitations depending on the platform you deploy on, so be aware of that, or help me fix it some time. :) In any case, I have noticed that sometimes it works alright on the mac, sometimes it does not. I don't see that under linux. neat. 
 
@@ -63,16 +65,10 @@ This seems to happen on my mac using podman, but not under linux/docker. so it's
 #### the thing above where all hops might not get metrics graphed
 as above.
 
-#### I really didn't specify any control over the mechanics of the containers.
-There's no control over:
-- db user
-- db credentials
-- db name
-- what port it listens on
-- a ton of other stuff
-
 #### graphs can show the wrong router when the path changes
 Hops are tracked by their position in the path (hop 1, hop 2, ...). If a router gets added or removed partway along the route, everything after it shifts by one. Your checked graphs then follow the position instead of the router, so a graph can briefly pick up a neighboring router's data (e.g. the destination graph shows the hop before it). It fixes itself when the path settles, but those points stay in the history. Details and the planned fix: [docs/hop-identity.md](docs/hop-identity.md).
+
+**Partly fixed:** the *destination* is now tracked properly, so Overview and destination stats follow it when the route changes. Intermediate hops in Selectable are still tracked by position.
 
 ### Things I want to do
 #### Sessions
@@ -87,15 +83,44 @@ because that's what got my brain re-interested in doing this. Do I want it to in
 #### SECURRRRRRITY
 since we're using nginx, is there a way I can roll a TLS cert so we can use https://hostname-port-whatever to get to the front end, having nginx present the secure side? IDK maybe there's a module for that I can just use that already exists. Seems useful. Most browsers hate http:// links now because people at large are inherently prone to not knowing what they're doing so instead of teaching, the IETF and Google are bent on TLS for everything by default, and if you don't things don't work. and OH you have a cert that's 30 days old? FOR SHAME. anyway maybe making the frontend compliant with this BS is a good idea for when the internet gets even more dumb.
 
-#### configurable Postgres host port in .env
-In my environment I needed to publish the database on a different host port to avoid clashing with another Postgres container on the same host:
-```yaml
-    ports:
-      - "5433:5432"
-```
-That should be settable in `.env` like the web port is, e.g. `POSTGRES_HOST_PORT=5433`.
+### Implemented changes / fixes
+Things that used to be on the lists above and are now done, newest first. Each one has a commit ID (`git show <id>` to see it). The [CHANGELOG](CHANGELOG.md) has the full details.
 
-Note: the stock `compose.yml` doesn't publish the database port at all, since the app reaches the DB over the internal compose network. So the clash only shows up when you add a mapping, e.g. to connect to the DB from the host. Ideally the port mapping is optional and off by default, and when it's on, both the host port and bind address come from `.env` (`127.0.0.1` by default, so the DB isn't exposed to the network by accident).
+#### Wish list
+- **Configurable Postgres host port**: optional, off by default, set from `.env`. See "connecting to the database from the host" below. (`ee6f9f8`)
+- **Kill switch**: click the ◉ logo dot to stop or resume all polling. It survives restarts. See "stopping all polling" below. (`c83a09c`)
+- **Longer and custom time ranges**:
+  - 2, 5, and 7-day presets.
+  - Custom "last N minutes to years".
+  - Absolute start/end ranges, shown static.
+  - A pop-out button on every graph.
+  - History kept for 90 days by default (`PINGTRACE_RETENTION_DAYS`), with older data compressed.
+
+  (`60ebe58`)
+- **UI improvements**:
+  - New Overview view (one big graph per target).
+  - Views renamed to Selectable / Trace View / NOC View.
+  - A "time to update" countdown.
+  - A draggable divider between table and graphs, and an auto-scale graphs option.
+
+  (`459fd47`)
+- **Uniform, compact line spacing** in every view, with the ASCII tree lines connecting. (`7706194`)
+- **Control over the containers**: DB user, password, and name, web port and bind address, max hops, `mtr` timeout, pool size, and container name prefix are all set in `.env`. See "configure" below. (`2d9e521`)
+
+#### Problems fixed
+- **Wrong loss on destination graphs**:
+  - Outages didn't show as loss at all.
+  - Overview briefly graphed an intermediate router as the destination (the "lots of red, then it goes away" effect).
+  - Single dropped probes looked like solid walls of loss on 30–60 minute views.
+
+  (`2dee601`)
+- **Data collection stopped after less than an hour**: leftover `mtr` processes piled up until the container couldn't start new ones. Fixed by running `tini` as the container's init process. `/health` now reports per-target freshness, and the container shows `unhealthy` when collection is stuck. (`b1ba853`)
+- **Polling intervals weren't real**: every target updated about every 5 seconds regardless of its interval. 0.5s and 1s now update at 0.5s and 1s. (`459fd47`)
+- **The UI froze after a while**: the browser piled up requests until the server couldn't keep up. Fixed by limiting each view to one request at a time, plus timeouts and automatic reconnects. (`2d9e521`)
+- **Fresh installs never pinged anything**: a missing database column. (`2d9e521`)
+
+#### Docs added
+- **Running behind nginx**: the WebSocket proxy settings needed for live updates. (`3a9b5bf`)
 
 ## how to use this mess (DRAFT - not yet complete)
 
@@ -116,6 +141,9 @@ Then edit `.env`. If you skip this, everything falls back to the defaults below.
 | `POSTGRES_USER` | `pingtrace` | database user |
 | `POSTGRES_PASSWORD` | `pingtrace_secret_password` | database password. change it |
 | `POSTGRES_DB` | `pingtrace` | database name |
+| `COMPOSE_FILE` | *(unset)* | set to `compose.yml:compose.db-port.yml` to publish the database on the host (see below) |
+| `POSTGRES_HOST_PORT` | `5432` | host port for the database, when published |
+| `POSTGRES_HOST_BIND` | `127.0.0.1` | host address for the database, when published (`127.0.0.1` = this machine only) |
 | `PINGTRACE_BIND` | `0.0.0.0` | host address the web UI listens on (`127.0.0.1` = this machine only) |
 | `PINGTRACE_PORT` | `8080` | host port the web UI listens on |
 | `PINGTRACE_MAX_HOPS` | `30` | max hops (TTL) mtr will probe |
@@ -127,6 +155,19 @@ Then edit `.env`. If you skip this, everything falls back to the defaults below.
 **Heads up:** the `POSTGRES_*` values only take effect the *first* time the database volume gets created. If you change them later, either change them inside Postgres yourself or wipe the data with `docker compose down -v` (this deletes all your ping history).
 
 `.env` is in `.gitignore`, so your password won't get committed.
+
+#### connecting to the database from the host (optional)
+The database isn't published on the host by default. The app talks to it inside Docker's own network, so it doesn't need a port mapping. If you want to reach it from outside Docker, e.g. with `psql` or a GUI client, turn on the optional `compose.db-port.yml` overlay in `.env`:
+
+```sh
+COMPOSE_FILE=compose.yml:compose.db-port.yml
+POSTGRES_HOST_PORT=5433        # any free port; 5433 avoids clashing with another Postgres on 5432
+POSTGRES_HOST_BIND=127.0.0.1   # this machine only (0.0.0.0 = your whole network)
+```
+
+Then run `docker compose up -d` and connect with e.g. `psql -h 127.0.0.1 -p 5433 -U pingtrace pingtrace`. On Windows, separate the files in `COMPOSE_FILE` with `;` instead of `:`.
+
+If you previously added a `ports:` mapping to the `db` service in `compose.yml` by hand, remove it, or `git pull` may conflict and the two mappings will clash.
 
 ### build
 docker compose up -d
