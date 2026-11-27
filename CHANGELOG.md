@@ -12,6 +12,21 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 10:26:57 -0500: README: implemented changes / fixes section
+
+- **Branch:** `20261127-db-port`
+- **Commit:** `3aab31d`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Docs
+- New README section, **"Implemented changes / fixes"**, with three parts (wish list, problems fixed, docs added), newest first. Each entry has its commit ID and a pointer to this changelog.
+- Known Issues:
+  - "No control over the containers" removed, since it's done.
+  - "Graphs can show the wrong router" notes that the destination part is fixed, while intermediate hops are still open.
+- The pre-release "sampling time and graphing time" note is kept as written, with an "Update: fixed" line added.
+
+---
+
 ## 2026-11-27 10:25:01 -0500: Optional, configurable database host port
 
 - **Branch:** `20261127-db-port`
