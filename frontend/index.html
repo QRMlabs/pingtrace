@@ -9,7 +9,13 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>◉ PINGTRACE</span>
+      <!-- Kill switch: click the dot to stop/resume all polling -->
+      <button id="killSwitch" class="logo-dot" type="button" title="Polling is running. Click to stop all polling.">◉</button>
+      <span class="brand-text">
+        <span>PINGTRACE</span>
+        <!-- Stacked under the name so showing it never shifts the toolbar layout -->
+        <span id="pausedLabel" class="paused-label hidden">not polling</span>
+      </span>
     </div>
 
     <!-- Target Selector & Add Target -->

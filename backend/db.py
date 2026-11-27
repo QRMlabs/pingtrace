@@ -27,6 +27,12 @@ MIGRATIONS = [
     "ALTER TABLE targets ADD COLUMN IF NOT EXISTS protocol VARCHAR(8) NOT NULL DEFAULT 'icmp'",
     # Marks the destination's sample in each sweep. NULL on rows recorded before this column.
     "ALTER TABLE ping_samples ADD COLUMN IF NOT EXISTS is_dest BOOLEAN",
+    # Small key/value store for app-wide settings (e.g. the polling kill switch)
+    """CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )""",
 ]
 
 
@@ -145,6 +151,26 @@ async def close_pool() -> None:
     if pool is not None:
         await pool.close()
         pool = None
+
+
+async def get_setting(key: str) -> tuple[str | None, datetime | None]:
+    """(value, updated_at) for an app setting, or (None, None) if it was never set."""
+    p = await init_pool()
+    row = await p.fetchrow("SELECT value, updated_at FROM app_settings WHERE key = $1", key)
+    return (row["value"], row["updated_at"]) if row else (None, None)
+
+
+async def set_setting(key: str, value: str) -> datetime:
+    p = await init_pool()
+    return await p.fetchval(
+        """
+        INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+        RETURNING updated_at
+        """,
+        key,
+        value,
+    )
 
 
 async def get_active_targets() -> list[dict]:

@@ -96,7 +96,8 @@ async def health():
             }
         )
     started_at = getattr(app.state, "started_at", now)
-    if now - started_at > 60:  # give workers a minute to start before judging
+    # While paused (kill switch) no data is expected, so stale targets aren't a problem
+    if not trace_manager.paused and now - started_at > 60:  # give workers a minute to start
         stale_hosts = [t["host"] for t in targets_out if t["stale"]]
         if stale_hosts:
             problems.append("no recent data for: " + ", ".join(stale_hosts))
@@ -107,7 +108,8 @@ async def health():
 
     pool = db.pool
     body = {
-        "status": "degraded" if problems else "ok",
+        "status": "degraded" if problems else ("paused" if trace_manager.paused else "ok"),
+        "polling_paused": trace_manager.paused,
         "problems": problems,
         "supervisor_seconds_since_ok": sup_age,
         "targets": targets_out,
@@ -147,6 +149,10 @@ async def create_target(payload: TargetCreate):
         return dict(row)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not add target: {exc}")
+
+
+class PollingUpdate(BaseModel):
+    paused: bool
 
 
 class TargetUpdate(BaseModel):
@@ -221,6 +227,20 @@ def pick_bucket_sec(span_sec: float, max_points: int | None) -> float:
     points = max_points if max_points and max_points > 0 else 1500
     wanted = max(0.5, span_sec / points)
     return next((b for b in NICE_BUCKETS_SEC if b >= wanted), math.ceil(wanted))
+
+
+@app.get("/api/polling")
+async def get_polling():
+    """Kill switch state."""
+    changed = trace_manager.paused_changed_at
+    return {"paused": trace_manager.paused, "changed_at": changed.isoformat() if changed else None}
+
+
+@app.post("/api/polling")
+async def set_polling(payload: PollingUpdate):
+    """Kill switch: {"paused": true} stops all pinging (survives restarts); false resumes."""
+    await trace_manager.set_paused(payload.paused)
+    return await get_polling()
 
 
 @app.get("/api/config")

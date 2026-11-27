@@ -12,6 +12,31 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 10:01:22 -0500: Kill switch to stop/resume all polling
+
+- **Branch:** `20261127-kill-switch`
+- **Commit:** `c83a09c`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Added
+- **Kill switch:** click the ◉ logo dot next to PINGTRACE to stop all pinging and tracing at once, without deleting targets or stopping containers. Click again to resume.
+  - **Running:** the dot slowly pulses between a darker and lighter shade of the accent color. It stays still if the system's "reduce motion" setting is on.
+  - **Stopped:** the dot turns solid red, and "not polling" appears under the name in a blocky pixel font. The countdown shows "— polling stopped".
+- **The stop is real, not just visual:** every worker is stopped immediately, killing any running `mtr`, and nothing new starts while stopped. Tested: 0 `mtr` processes and 0 probes sent within 2 seconds.
+- **It sticks:** the state is saved in a new `app_settings` table, so it survives page reloads and container restarts (startup logs a warning if polling is stopped).
+- **Every browser stays in sync:** each change is pushed over the live connection to all open browsers.
+- **API:** `GET /api/polling` and `POST /api/polling` with `{"paused": true|false}`.
+- **Font:** Press Start 2P (SIL Open Font License), bundled in `frontend/fonts/` with its license so it works offline. The actual Minecraft font is proprietary, so this is the closest free equivalent.
+
+### Changed
+- `/health` reports `"status": "paused"` (HTTP 200) while polling is stopped, instead of flagging every target as stale, so the container doesn't go `unhealthy`. New field: `polling_paused`.
+- README: the kill switch moved from "Things I want to do" to a usage section.
+
+### Notes
+- The label sits under the name rather than beside it, so showing it never shifts the toolbar. Beside it, the label made the toolbar wrap onto a second row at common window widths.
+
+---
+
 ## 2026-11-27 09:34:42 -0500: Time ranges, pop-out graphs, 90-day retention
 
 - **Branch:** `20261127-time-ranges` (built on `20261127-loss-accuracy`)
