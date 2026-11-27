@@ -65,11 +65,6 @@ This seems to happen on my mac using podman, but not under linux/docker. so it's
 #### the thing above where all hops might not get metrics graphed
 as above.
 
-#### graphs can show the wrong router when the path changes
-Hops are tracked by their position in the path (hop 1, hop 2, ...). If a router gets added or removed partway along the route, everything after it shifts by one. Your checked graphs then follow the position instead of the router, so a graph can briefly pick up a neighboring router's data (e.g. the destination graph shows the hop before it). It fixes itself when the path settles, but those points stay in the history. Details and the planned fix: [docs/hop-identity.md](docs/hop-identity.md).
-
-**Partly fixed:** the *destination* is now tracked properly, so Overview and destination stats follow it when the route changes. Intermediate hops in Selectable are still tracked by position.
-
 ### Things I want to do
 #### Sessions
 Right now this is great for ad-hoc, because I can build it, use it, and destory it when I'm done. Mission accomplished. But what if I put this on an internal server and my friend Bob wants to monitor the yahoo stocks page? well if he adds it, I see it also. I might not want to. Seems like this is a good case for sessionizing things.
@@ -87,6 +82,7 @@ since we're using nginx, is there a way I can roll a TLS cert so we can use http
 Things that used to be on the lists above and are now done, newest first. Each one has a commit ID (`git show <id>` to see it). The [CHANGELOG](CHANGELOG.md) has the full details.
 
 #### Wish list
+- **Route-change tracking**: the IP of any hop whose router has changed since the target was added is shown in a distinct blue-violet in Selectable, Trace View, and NOC. Hovering shows how many changes, the last one, and which routers were seen. Graphs get thin vertical markers wherever the route changed at or before that hop.
 - **Favicon**: the ◉ logo as the browser tab icon. It turns red while polling is stopped.
 - **Configurable Postgres host port**: optional, off by default, set from `.env`. See "connecting to the database from the host" below. (`ee6f9f8`)
 - **Kill switch**: click the ◉ logo dot to stop or resume all polling. It survives restarts. See "stopping all polling" below. (`c83a09c`)
@@ -109,6 +105,7 @@ Things that used to be on the lists above and are now done, newest first. Each o
 - **Control over the containers**: DB user, password, and name, web port and bind address, max hops, `mtr` timeout, pool size, and container name prefix are all set in `.env`. See "configure" below. (`2d9e521`)
 
 #### Problems fixed
+- **Graphs could show the wrong router when the path changed**: hops were tracked by position, so when a router appeared or disappeared partway along the route, graphs and selections picked up a neighboring router's data. Hops are now tracked by router, so checkmarks and graphs follow it. Unanswered probes count against the router last seen at that position, so rows no longer flicker to `???`. Details: [docs/hop-identity.md](docs/hop-identity.md).
 - **One bad target made the whole container `unhealthy`**: e.g. a typo'd hostname or a host that's down. Now `/health` lists it under `warnings` with status `"warning"` (still HTTP 200). It only returns 503 for app-wide problems: nothing collecting at all, the supervisor stalled, or leftover processes piling up.
 - **Wrong loss on destination graphs**:
   - Outages didn't show as loss at all.

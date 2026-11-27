@@ -6,9 +6,15 @@ let currentView = "split";
 let range = { mode: "live", minutes: 15 };
 let retentionDays = 90;
 let pollingPaused = false; // kill switch state (server is the source of truth)
-// Graph selections per target: targetId -> Set of hop numbers. A target that isn't in the
-// map has never been viewed, so it gets the default (destination hop only) on first view.
+// Graph selections per target: targetId -> Set of row keys. Keys identify routers, not
+// positions, so a selection follows a router if the route moves it to another hop:
+//   "dest"          the destination, wherever it is
+//   "ip:<address>"  a router
+//   "pos:<n>"       a hop position that has never answered ("???")
+// A target that isn't in the map has never been viewed, so it gets the default
+// (destination only) on first view.
 const hopSelections = new Map();
+
 let serverClockOffsetSec = 0; // browser clock minus server clock
 const lastSweepAt = new Map(); // targetId -> Date.now() when its last live sweep arrived
 
@@ -24,6 +30,19 @@ function selectedHopsFor(targetId) {
 
 function targetLabel(t) {
   return t.alias ? `${t.alias} (${t.host})` : t.host;
+}
+
+// Route-change info for a table row (lifetime, since the target was added)
+function routeChangeTitle(h) {
+  if (!h.route_changes) return "";
+  const n = h.route_changes;
+  const last = h.last_route_change ? formatLocal(Date.parse(h.last_route_change) / 1000) : "?";
+  const seen = (h.routers_seen || []).join(", ");
+  return `The router at hop ${h.hop_number} has changed ${n} time${n === 1 ? "" : "s"} since this target was added (last: ${last}). Routers seen here: ${seen}`;
+}
+
+function ipCellAttrs(h) {
+  return h.route_changes ? ` class="mono route-changed" title="${routeChangeTitle(h)}"` : ` class="mono"`;
 }
 
 // --- Time range helpers ---
@@ -370,7 +389,7 @@ function buildMiniGraphHTML(hop, target) {
 let collapsedTargets = new Set();
 
 function renderHopRowHTML(h, targetObj, treePrefix = "") {
-  const isSelected = hopSelections.get(targetObj.id)?.has(h.hop_number) ?? false;
+  const isSelected = hopSelections.get(targetObj.id)?.has(h.key) ?? false;
   const fmt = (v) => (v != null ? `${v.toFixed(1)} ms` : "—");
   const statusClass = h.status === "UP" ? "status-up" : "status-down";
   const hopCol = treePrefix
@@ -382,7 +401,7 @@ function renderHopRowHTML(h, targetObj, treePrefix = "") {
     <td><input type="checkbox" ${isSelected ? "checked" : ""} /></td>
     <td class="mono">${hopCol}</td>
     <td class="${statusClass}">${h.status}</td>
-    <td class="mono" style="${ipStyle}">${h.ip_address}</td>
+    <td${ipCellAttrs(h)} style="${ipStyle}">${h.ip_address}</td>
     <td style="color: var(--text-secondary)">${h.hostname || ""}</td>
     <td class="mono">${fmt(h.avg_ms)}</td>
     <td class="mono">${fmt(h.min_ms)}</td>
@@ -463,7 +482,7 @@ async function refreshSummaryNow() {
           tr.addEventListener("click", () => {
             activeTargetId = t.id;
             document.getElementById("targetSelect").value = t.id;
-            hopSelections.set(t.id, new Set([h.hop_number]));
+            hopSelections.set(t.id, new Set([h.key]));
             // Jump to Selectable to inspect this hop's graph
             setView("split");
           });
@@ -482,18 +501,18 @@ async function refreshSummaryNow() {
   if (!res.ok) return;
   const data = await res.json();
 
-  // First time this target is viewed: graph only the destination hop
+  // First time this target is viewed: graph only the destination
   if (!hopSelections.has(targetId) && data.hops.length > 0) {
-    hopSelections.set(targetId, new Set([data.hops.at(-1).hop_number]));
+    hopSelections.set(targetId, new Set(["dest"]));
     refreshCharts();
   }
   const selectedHops = selectedHopsFor(targetId);
 
   tbody.innerHTML = "";
   data.hops.forEach((h) => {
-    const isSelected = selectedHops.has(h.hop_number);
+    const isSelected = selectedHops.has(h.key);
     const tr = document.createElement("tr");
-    tr.dataset.hop = h.hop_number;
+    tr.dataset.key = h.key;
     if (isSelected) tr.classList.add("selected");
     tr.innerHTML = renderHopRowHTML(h, data.target, "");
 
@@ -502,10 +521,10 @@ async function refreshSummaryNow() {
         const cb = tr.querySelector('input[type="checkbox"]');
         cb.checked = !cb.checked;
       }
-      if (selectedHops.has(h.hop_number)) {
-        selectedHops.delete(h.hop_number);
+      if (selectedHops.has(h.key)) {
+        selectedHops.delete(h.key);
       } else {
-        selectedHops.add(h.hop_number);
+        selectedHops.add(h.key);
       }
       refreshSummary();
       refreshCharts();
@@ -521,7 +540,7 @@ document.getElementById("selectAllHops").addEventListener("change", (e) => {
   if (!activeTargetId || currentView !== "split") return;
   const selectedHops = selectedHopsFor(activeTargetId);
   if (e.target.checked) {
-    document.querySelectorAll("#hopTableBody tr[data-hop]").forEach((tr) => selectedHops.add(Number(tr.dataset.hop)));
+    document.querySelectorAll("#hopTableBody tr[data-key]").forEach((tr) => selectedHops.add(tr.dataset.key));
   } else {
     selectedHops.clear();
   }
@@ -551,7 +570,8 @@ function tickLabel(epochSec, spanSec, stepSec) {
 // view: {start, end} in epoch seconds, as returned with the data. For live ranges end is the
 // server time the data was fetched, so a graph only moves when new data arrives, never on
 // redraws (resize, theme change, etc.). Absolute ranges are fixed.
-function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT, view = null) {
+// markers: epoch seconds of route changes to draw as thin vertical lines
+function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT, view = null, markers = []) {
   const dpr = window.devicePixelRatio || 1;
   // Fit the card's content box (clientWidth includes padding)
   const parentStyle = getComputedStyle(canvas.parentElement);
@@ -573,6 +593,7 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   const zoneGood = styles.getPropertyValue("--zone-good").trim();
   const zoneWarn = styles.getPropertyValue("--zone-warn").trim();
   const zoneBad = styles.getPropertyValue("--zone-bad").trim();
+  const routeColor = styles.getPropertyValue("--route-changed").trim();
 
   const padL = 52, padR = 42, padT = 10, padB = 24;
   const plotW = width - padL - padR;
@@ -663,6 +684,25 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   ctx.rect(padL, padT, plotW, plotH);
   ctx.clip();
 
+  // Route-change markers: a thin vertical line in the middle of each time slice where the
+  // route changed (at or before this hop on the path)
+  if (markers && markers.length) {
+    const mBucket = seriesData.bucketSec || 1;
+    ctx.save();
+    ctx.strokeStyle = routeColor;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 1.5;
+    for (const t of markers) {
+      if (t < startSec) continue;
+      const x = Math.round(xForTime(t + mBucket / 2)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + plotH);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // Packet Loss vertical red bars: one per bucket, exactly as wide as the bucket's time
   // slice, with height = share of probes lost in it. (Previously each bar was at least 2px
   // wide even for 1-sample buckets, so single drops looked like solid walls of loss.)
@@ -727,7 +767,7 @@ function redrawCharts() {
   const height = chartCanvasHeight(cards);
   cards.forEach((card) => {
     const c = card._chart;
-    if (c) drawHopCanvas(card.querySelector("canvas"), c.series, c.target, height, c.view);
+    if (c) drawHopCanvas(card.querySelector("canvas"), c.series, c.target, height, c.view, c.markers);
   });
 }
 
@@ -751,6 +791,7 @@ function renderChartCards(items) {
         <div class="chart-card-header">
           <strong class="chart-title"></strong>
           <span class="chart-meta">
+            <span class="route-legend hidden" title="Vertical lines mark when the route changed at or before this hop">┃ route change</span>
             <span class="chart-window-label"></span>
             ${item.popout ? `<button class="popout-btn" title="Pop out this graph into its own window">⧉</button>` : ""}
           </span>
@@ -770,6 +811,7 @@ function renderChartCards(items) {
       }
     }
     card.querySelector(".chart-title").textContent = item.title;
+    card.querySelector(".route-legend").classList.toggle("hidden", !(item.markers && item.markers.length));
     card.querySelector(".chart-window-label").textContent = isAbsolute() ? rangeLabel() : `Window: ${rangeLabel()}`;
     card._chart = item;
     container.appendChild(card); // (re)append keeps cards in the requested order
@@ -788,6 +830,12 @@ function chartPlotPoints() {
 // Attach the bucket size to a series so the loss bars can be drawn at the right width
 function withBucket(series, hist) {
   return series ? { ...series, bucketSec: hist.bucket_sec } : series;
+}
+
+// Route-change marker times relevant to a graph: changes at or before hop `position` on
+// the path (a change upstream affects everything after it). Infinity = all changes.
+function markersFor(hist, position = Infinity) {
+  return (hist.route_changes || []).filter(([, hop]) => hop <= position).map(([t]) => t);
 }
 
 function noteServerTime(hist) {
@@ -812,7 +860,7 @@ async function refreshChartsNow() {
   emptyMsg.classList.add("hidden");
 
   const res = await apiFetch(
-    `/api/targets/${targetId}/history?${rangeQuery()}&max_points=${chartPlotPoints()}`
+    `/api/targets/${targetId}/history?${rangeQuery()}&max_points=${chartPlotPoints()}&by=ip`
   );
   if (!res.ok) return;
   const hist = await res.json();
@@ -820,18 +868,31 @@ async function refreshChartsNow() {
   if (currentView !== "split" || activeTargetId !== targetId) return;
   noteServerTime(hist);
   const target = targets.find((t) => t.id === targetId);
+  // Current hop number of each series (from the same response, so it can't lag behind)
+  const positions = hist.positions || {};
 
+  // Graphs in path order; routers pinned earlier that are no longer in the path go last
+  const position = (key) => (key === "dest" ? 1e6 : positions[key] ?? 1e5);
   const items = Array.from(selectedHops)
-    .sort((a, b) => a - b)
-    .filter((hopNum) => hist.hops[hopNum] && hist.hops[hopNum].timestamps.length > 0)
-    .map((hopNum) => ({
-      key: `t${targetId}-h${hopNum}`,
-      title: `Hop #${hopNum} — Latency (ms) & Packet Loss (%)`,
-      series: withBucket(hist.hops[hopNum], hist),
-      target,
-      view: { start: hist.range_start, end: hist.range_end },
-      popout: { target: targetId, series: String(hopNum) },
-    }));
+    .sort((a, b) => position(a) - position(b))
+    .filter((key) => hist.series?.[key] && hist.series[key].timestamps.length > 0)
+    .map((key) => {
+      const hopNow = positions[key];
+      let title;
+      if (key === "dest") title = `Destination${hist.dest_hop ? ` (hop #${hist.dest_hop})` : ""} — Latency (ms) & Packet Loss (%)`;
+      else if (key.startsWith("pos:")) title = `Hop #${key.slice(4)} (not answering) — Latency (ms) & Packet Loss (%)`;
+      else if (hopNow != null) title = `Hop #${hopNow} · ${key.slice(3)} — Latency (ms) & Packet Loss (%)`;
+      else title = `${key.slice(3)} — no longer in the path (pinned) — Latency (ms) & Packet Loss (%)`;
+      return {
+        key: `t${targetId}-${key}`,
+        title,
+        series: withBucket(hist.series[key], hist),
+        target,
+        view: { start: hist.range_start, end: hist.range_end },
+        markers: markersFor(hist, key === "dest" || hopNow == null ? Infinity : hopNow),
+        popout: { target: targetId, series: key },
+      };
+    });
   renderChartCards(items);
 }
 
@@ -860,6 +921,7 @@ function overviewFetcher(targetId) {
           series: withBucket(series, hist),
           destHop: series ? hist.dest_hop : null,
           view: { start: hist.range_start, end: hist.range_end },
+          markers: markersFor(hist), // any route change affects the destination
         });
         if (currentView === "overview") renderOverview();
       })
@@ -881,6 +943,7 @@ function renderOverview() {
       series: hasData ? cached.series : emptySeries,
       target: t,
       view: cached ? cached.view : null,
+      markers: cached ? cached.markers : [],
       popout: { target: t.id, series: "dest" },
       onClick: () => {
         activeTargetId = t.id;
@@ -910,7 +973,8 @@ async function refreshOverviewNow() {
 const refreshCharts = coalesce(refreshChartsNow);
 
 // --- Pop-out graphs ---
-// Opens one graph in its own window: /?popout=1&target=ID&series=dest|<hop>&<range>.
+// Opens one graph in its own window: /?popout=1&target=ID&series=<row key>&<range>
+// (row key: "dest", "ip:<router>", or "pos:<n>").
 // It stays live (follows its target's updates) for live ranges, static for absolute ones.
 function openPopout(chart) {
   if (!chart || !chart.popout) return;
@@ -928,19 +992,26 @@ async function refreshPopoutNow() {
   const isDest = which === "dest";
   const res = await apiFetch(
     `/api/targets/${targetId}/history?${rangeQuery()}&max_points=${chartPlotPoints()}` +
-      (isDest ? "&dest_only=true" : "")
+      (isDest ? "&dest_only=true" : "&by=ip")
   );
   if (!res.ok) return;
   const hist = await res.json();
   noteServerTime(hist);
-  const series = hist.hops[isDest ? "0" : which] || { timestamps: [], rtt: [], pl: [] };
+  const empty = { timestamps: [], rtt: [], pl: [] };
+  const series = (isDest ? hist.hops?.["0"] : hist.series?.[which]) || empty;
   const name = target ? targetLabel(target) : `target ${targetId}`;
   const title = isDest
     ? `◉ ${name} — destination${hist.dest_hop ? ` (hop ${hist.dest_hop})` : ""}`
-    : `◉ ${name} — hop #${which}`;
+    : which.startsWith("pos:")
+      ? `◉ ${name} — hop #${which.slice(4)}`
+      : `◉ ${name} — router ${which.slice(3)}`;
   document.title = `${title} · PingTrace`;
   renderChartCards([
-    { key: "popout", title, series: withBucket(series, hist), target, view: { start: hist.range_start, end: hist.range_end } },
+    {
+      key: "popout", title, series: withBucket(series, hist), target,
+      view: { start: hist.range_start, end: hist.range_end },
+      markers: markersFor(hist),
+    },
   ]);
 }
 
@@ -1128,10 +1199,10 @@ async function refreshTerminalViewNow() {
   await Promise.all(
     targetIds.map(async (tid) => {
       // Sparklines are only ~24 chars wide, so ask the server for a pre-bucketed, small series
-      const hRes = await apiFetch(`/api/targets/${tid}/history?${rangeQuery()}&max_points=96`);
+      const hRes = await apiFetch(`/api/targets/${tid}/history?${rangeQuery()}&max_points=96&by=ip`);
       if (hRes.ok) {
         const hJson = await hRes.json();
-        histories[tid] = hJson.hops || {};
+        histories[tid] = hJson.series || {};
       }
     })
   );
@@ -1148,7 +1219,7 @@ async function refreshTerminalViewNow() {
     const timeStr = dest.last_rtt_ms != null ? `${Math.round(dest.last_rtt_ms)} ms` : "—";
     const sinceStr = new Date(dest.state_changed_at).toLocaleTimeString([], { hour12: false });
     const title = dest.target_alias ? `${dest.target_alias} (${dest.target_host})` : dest.target_host;
-    const destSpark = buildAnsiSparkline(hopHistMap[dest.hop_number], targetObj);
+    const destSpark = buildAnsiSparkline(hopHistMap[dest.key], targetObj);
 
     // 1. Parent Target Row (Target / Last Hop summary first)
     const parentTr = document.createElement("tr");
@@ -1170,11 +1241,15 @@ async function refreshTerminalViewNow() {
       const hStatusColor = hUp ? "#00ff41" : "#ff3333";
       const hTime = h.last_rtt_ms != null ? `${Math.round(h.last_rtt_ms)} ms` : "—";
       const hSince = new Date(h.state_changed_at).toLocaleTimeString([], { hour12: false });
-      const hopSpark = buildAnsiSparkline(hopHistMap[h.hop_number], targetObj);
+      const hopSpark = buildAnsiSparkline(hopHistMap[h.key], targetObj);
+      // Router at this hop has changed at some point: show the IP in the route-change color
+      const ipAttrs = h.route_changes
+        ? ` class="noc-route-changed" title="${routeChangeTitle(h)}"`
+        : "";
 
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td style="white-space:pre"><span style="color:#555">${branch}</span> ${h.ip_address}</td>
+        <td style="white-space:pre"><span style="color:#555">${branch}</span> <span${ipAttrs}>${h.ip_address}</span></td>
         <td style="color:${hStatusColor}">${h.status}</td>
         <td>${hTime}</td>
         <td>${hSince}</td>

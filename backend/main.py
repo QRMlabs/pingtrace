@@ -266,11 +266,64 @@ async def get_config():
     return {"retention_days": db.RETENTION_DAYS}
 
 
+def _stats_sql(use_rollup: bool) -> str:
+    """Per-hop stats over a range, keyed by router: answering hops by their IP (so a
+    router's stats follow it if the route moves it to another position), hops that have
+    never answered ("???") by position. $1 target, $2/$3 range start/end."""
+    if use_rollup:
+        cols = """
+                MIN(rtt_min) AS min_ms,
+                SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0) AS avg_ms,
+                MAX(rtt_max) AS max_ms,
+                -- sample std dev from per-minute sums and sums of squares
+                COALESCE(SQRT(GREATEST(
+                    (SUM(rtt_sumsq) - SUM(rtt_sum) * SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0))
+                    / NULLIF(SUM(rtt_n) - 1, 0), 0)), 0) AS jitter_ms,
+                (SUM(drops)::float / GREATEST(SUM(n), 1)) * 100.0 AS pl_pct"""
+        src = "ping_samples_1m WHERE target_id = $1 AND bucket >= $2 AND bucket < $3"
+    else:
+        cols = """
+                MIN(rtt_ms) AS min_ms,
+                AVG(rtt_ms) AS avg_ms,
+                MAX(rtt_ms) AS max_ms,
+                COALESCE(STDDEV(rtt_ms), 0) AS jitter_ms,
+                (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct"""
+        src = "ping_samples WHERE target_id = $1 AND time >= $2 AND time < $3"
+    return f"""
+        stats_ip AS (
+            SELECT ip_address, {cols}
+            FROM {src} AND ip_address <> '???'
+            GROUP BY ip_address
+        ),
+        stats_pos AS (
+            SELECT hop_number, {cols}
+            FROM {src} AND ip_address = '???'
+            GROUP BY hop_number
+        )"""
+
+
+def _row_key(hop_number: int, ip: str, dest_hop: int | None) -> str:
+    """Stable identity for a table row / graph series: the destination, a router IP, or
+    (for hops that have never answered) a position."""
+    if dest_hop is not None and hop_number == dest_hop:
+        return "dest"
+    return f"pos:{hop_number}" if ip == "???" else f"ip:{ip}"
+
+
+def _route_info(r) -> dict:
+    return {
+        "route_changes": r["rc_changes"] or 0,
+        "last_route_change": r["rc_last"].isoformat() if r["rc_last"] else None,
+        "routers_seen": list(r["rc_routers"] or []),
+    }
+
+
 @app.get("/api/targets/{target_id}/summary")
 async def get_target_summary(
     target_id: int, window_minutes: float = 15, start: float | None = None, end: float | None = None
 ):
-    """Current hop states merged with Min/Avg/Max/Jitter/PL% stats over the range."""
+    """Current hop states merged with Min/Avg/Max/Jitter/PL% stats over the range, plus
+    each hop's lifetime route-change info (how often its router changed, which routers)."""
     p = await db.init_pool()
     target = await p.fetchrow("SELECT * FROM targets WHERE id = $1", target_id)
     if not target:
@@ -278,52 +331,22 @@ async def get_target_summary(
     start_dt, end_dt = resolve_range(window_minutes, start, end)
     use_rollup = db.ROLLUP_READY and (end_dt - start_dt).total_seconds() >= ROLLUP_STATS_MIN_SEC
 
-    if use_rollup:
-        # Same stats from per-minute sums; jitter = sample std dev from sum & sum of squares
-        stats_sql = """
-            SELECT
-                hop_number,
-                MIN(rtt_min) AS min_ms,
-                SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0) AS avg_ms,
-                MAX(rtt_max) AS max_ms,
-                COALESCE(SQRT(GREATEST(
-                    (SUM(rtt_sumsq) - SUM(rtt_sum) * SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0))
-                    / NULLIF(SUM(rtt_n) - 1, 0), 0)), 0) AS jitter_ms,
-                (SUM(drops)::float / GREATEST(SUM(n), 1)) * 100.0 AS pl_pct
-            FROM ping_samples_1m
-            WHERE target_id = $1 AND bucket >= $2 AND bucket < $3
-            GROUP BY hop_number"""
-    else:
-        stats_sql = """
-            SELECT
-                hop_number,
-                MIN(rtt_ms) AS min_ms,
-                AVG(rtt_ms) AS avg_ms,
-                MAX(rtt_ms) AS max_ms,
-                COALESCE(STDDEV(rtt_ms), 0) AS jitter_ms,
-                (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
-            FROM ping_samples
-            WHERE target_id = $1 AND time >= $2 AND time < $3
-            GROUP BY hop_number"""
-
     rows = await p.fetch(
         f"""
-        WITH stats AS ({stats_sql})
+        WITH {_stats_sql(use_rollup)}
         SELECT
-            hs.hop_number,
-            hs.ip_address,
-            hs.hostname,
-            hs.status,
-            hs.last_rtt_ms,
-            hs.state_changed_at,
-            hs.updated_at,
-            s.min_ms,
-            s.avg_ms,
-            s.max_ms,
-            s.jitter_ms,
-            COALESCE(s.pl_pct, 0.0) AS pl_pct
+            hs.hop_number, hs.ip_address, hs.hostname, hs.status, hs.last_rtt_ms,
+            hs.state_changed_at, hs.updated_at,
+            COALESCE(si.min_ms, sp.min_ms) AS min_ms,
+            COALESCE(si.avg_ms, sp.avg_ms) AS avg_ms,
+            COALESCE(si.max_ms, sp.max_ms) AS max_ms,
+            COALESCE(si.jitter_ms, sp.jitter_ms) AS jitter_ms,
+            COALESCE(si.pl_pct, sp.pl_pct, 0.0) AS pl_pct,
+            rs.changes AS rc_changes, rs.last_change AS rc_last, rs.routers AS rc_routers
         FROM hop_states hs
-        LEFT JOIN stats s ON s.hop_number = hs.hop_number
+        LEFT JOIN stats_ip si ON hs.ip_address <> '???' AND si.ip_address = hs.ip_address
+        LEFT JOIN stats_pos sp ON hs.ip_address = '???' AND sp.hop_number = hs.hop_number
+        LEFT JOIN hop_route_stats rs ON rs.target_id = hs.target_id AND rs.hop_number = hs.hop_number
         WHERE hs.target_id = $1
         ORDER BY hs.hop_number ASC
         """,
@@ -332,9 +355,12 @@ async def get_target_summary(
         end_dt,
     )
 
+    dest_hop = rows[-1]["hop_number"] if rows else None
     hops = []
     for r in rows:
-        item = dict(r)
+        item = {k: r[k] for k in r.keys() if not k.startswith("rc_")}
+        item.update(_route_info(r))
+        item["key"] = _row_key(r["hop_number"], r["ip_address"], dest_hop)
         # Attach cached reverse DNS if worker resolved it in memory
         cached_dns = trace_manager._dns_cache.get(item["ip_address"])
         if cached_dns and not item["hostname"]:
@@ -346,20 +372,26 @@ async def get_target_summary(
 
 @app.get("/api/states")
 async def get_all_states():
-    """Flat list of all hops across all targets (used by Terminal / NOC watchlist mode)."""
+    """Flat list of all hops across all targets (used by the NOC watchlist), with each
+    row's series key and lifetime route-change info."""
     p = await db.init_pool()
     rows = await p.fetch(
         """
-        SELECT hs.*, t.host AS target_host, t.alias AS target_alias
+        SELECT hs.*, t.host AS target_host, t.alias AS target_alias,
+               MAX(hs.hop_number) OVER (PARTITION BY hs.target_id) AS dest_hop,
+               rs.changes AS rc_changes, rs.last_change AS rc_last, rs.routers AS rc_routers
         FROM hop_states hs
         JOIN targets t ON t.id = hs.target_id
+        LEFT JOIN hop_route_stats rs ON rs.target_id = hs.target_id AND rs.hop_number = hs.hop_number
         WHERE t.is_active = TRUE
         ORDER BY hs.target_id ASC, hs.hop_number ASC
         """
     )
     results = []
     for r in rows:
-        item = dict(r)
+        item = {k: r[k] for k in r.keys() if not k.startswith("rc_") and k != "dest_hop"}
+        item.update(_route_info(r))
+        item["key"] = _row_key(r["hop_number"], r["ip_address"], r["dest_hop"])
         cached_dns = trace_manager._dns_cache.get(item["ip_address"])
         if cached_dns and not item["hostname"]:
             item["hostname"] = cached_dns
@@ -375,64 +407,66 @@ async def get_target_history(
     end: float | None = None,
     max_points: int | None = None,
     dest_only: bool = False,
+    by: str = "hop",
 ):
-    """Time-series samples grouped by hop, for graphs and sparklines.
+    """Time-series samples for graphs and sparklines.
 
     Range: a live window (window_minutes ending now) or an absolute start/end (epoch sec).
-    max_points caps buckets per hop (graphs pass their pixel width, sparklines ~100).
-    dest_only returns just the destination's samples as one series under key 0, plus
-    dest_hop = where the destination is right now.
+    max_points caps buckets per series (graphs pass their pixel width, sparklines ~100).
+    Series grouping:
+      by=hop (default): "hops" keyed by hop position (legacy).
+      by=ip: "series" keyed like table rows: "ip:<router>" (follows a router wherever the
+             route puts it), "pos:<n>" for hops that never answered, and "dest" for the
+             destination.
+             Also "positions": {key: current hop number} for keys in the path now.
+      dest_only=true: just the destination, as "hops" key 0, plus dest_hop.
+    Always includes "route_changes": [[bucket_time, lowest hop that changed], ...] for
+    drawing route-change markers.
     Buckets of a minute or more are read from the 1-minute rollup.
     """
+    if by not in ("hop", "ip"):
+        raise HTTPException(status_code=400, detail="by must be 'hop' or 'ip'")
     p = await db.init_pool()
     start_dt, end_dt = resolve_range(window_minutes, start, end)
     span_sec = (end_dt - start_dt).total_seconds()
     bucket_sec = pick_bucket_sec(span_sec, max_points)
+    use_rollup = db.ROLLUP_READY and bucket_sec >= 60
+    if use_rollup:
+        src, tcol = "ping_samples_1m", "bucket"
+        rtt = "SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0)"
+        pl = "(SUM(drops)::float / GREATEST(SUM(n), 1)) * 100.0"
+    else:
+        src, tcol = "ping_samples", "time"
+        rtt = "AVG(rtt_ms)"
+        pl = "(COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0"
 
-    # Destination filter: flagged samples, or (rows from before the flag existed) the
-    # current last hop
+    # Destination: flagged samples, or (rows from before the flag existed) the current last hop
     dest_filter = """(
-              NOT $5::boolean
-              OR is_dest
+              is_dest
               OR (is_dest IS NULL AND hop_number = (
                   SELECT MAX(hop_number) FROM hop_states WHERE target_id = $2
               ))
           )"""
-    if db.ROLLUP_READY and bucket_sec >= 60:
-        sql = f"""
-        SELECT
-            time_bucket(($1 || ' seconds')::interval, bucket) AS b,
-            CASE WHEN $5::boolean THEN 0 ELSE hop_number END AS hop,
-            SUM(rtt_sum) / NULLIF(SUM(rtt_n), 0) AS rtt_ms,
-            (SUM(drops)::float / GREATEST(SUM(n), 1)) * 100.0 AS pl_pct
-        FROM ping_samples_1m
-        WHERE target_id = $2 AND bucket >= $3 AND bucket < $4 AND {dest_filter}
-        GROUP BY 1, 2
-        ORDER BY 1, 2
-        """
-    else:
-        sql = f"""
-        SELECT
-            time_bucket(($1 || ' seconds')::interval, time) AS b,
-            -- dest_only: one series, even if the route moved the destination between hops
-            CASE WHEN $5::boolean THEN 0 ELSE hop_number END AS hop,
-            AVG(rtt_ms) AS rtt_ms,
-            (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
-        FROM ping_samples
-        WHERE target_id = $2 AND time >= $3 AND time < $4 AND {dest_filter}
-        GROUP BY 1, 2
-        ORDER BY 1, 2
-        """
-    rows = await p.fetch(sql, str(bucket_sec), target_id, start_dt, end_dt, dest_only)
 
-    by_hop: dict[int, dict] = {}
-    for r in rows:
-        h = r["hop"]
-        if h not in by_hop:
-            by_hop[h] = {"timestamps": [], "rtt": [], "pl": []}
-        by_hop[h]["timestamps"].append(round(r["b"].timestamp(), 2))
-        by_hop[h]["rtt"].append(round(r["rtt_ms"], 2) if r["rtt_ms"] is not None else None)
-        by_hop[h]["pl"].append(round(r["pl_pct"], 1))
+    async def fetch_series(key_expr: str, where_extra: str = "TRUE") -> dict:
+        rows = await p.fetch(
+            f"""
+            SELECT time_bucket(($1 || ' seconds')::interval, {tcol}) AS b, {key_expr} AS k,
+                   {rtt} AS rtt_ms, {pl} AS pl_pct
+            FROM {src}
+            WHERE target_id = $2 AND {tcol} >= $3 AND {tcol} < $4 AND {where_extra}
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+            """,
+            str(bucket_sec), target_id, start_dt, end_dt,
+        )
+        out: dict = {}
+        for r in rows:
+            series = out.setdefault(r["k"], {"timestamps": [], "rtt": [], "pl": []})
+            series["timestamps"].append(round(r["b"].timestamp(), 2))
+            series["rtt"].append(round(r["rtt_ms"], 2) if r["rtt_ms"] is not None else None)
+            series["pl"].append(round(r["pl_pct"], 1))
+        return out
 
     body = {
         "target_id": target_id,
@@ -442,12 +476,41 @@ async def get_target_history(
         "range_start": start_dt.timestamp(),
         "range_end": end_dt.timestamp(),
         "bucket_sec": bucket_sec,
-        "hops": by_hop,
     }
     if dest_only:
+        body["hops"] = await fetch_series("0", dest_filter)
+    elif by == "ip":
+        series = await fetch_series(
+            "CASE WHEN ip_address = '???' THEN 'pos:' || hop_number ELSE 'ip:' || ip_address END"
+        )
+        dest = await fetch_series("'dest'", dest_filter)
+        series.update(dest)
+        body["series"] = series
+        # Where each series is in the path right now (keys missing here are routers that
+        # are no longer in the path)
+        states = await p.fetch(
+            "SELECT hop_number, ip_address FROM hop_states WHERE target_id = $1 ORDER BY hop_number",
+            target_id,
+        )
+        last = states[-1]["hop_number"] if states else None
+        body["positions"] = {_row_key(r["hop_number"], r["ip_address"], last): r["hop_number"] for r in states}
+    else:
+        body["hops"] = await fetch_series("hop_number")
+    if dest_only or by == "ip":
         body["dest_hop"] = await p.fetchval(
             "SELECT MAX(hop_number) FROM hop_states WHERE target_id = $1", target_id
         )
+
+    changes = await p.fetch(
+        """
+        SELECT time_bucket(($1 || ' seconds')::interval, time) AS b, MIN(hop_number) AS hop
+        FROM route_changes
+        WHERE target_id = $2 AND time >= $3 AND time < $4
+        GROUP BY 1 ORDER BY 1
+        """,
+        str(bucket_sec), target_id, start_dt, end_dt,
+    )
+    body["route_changes"] = [[round(r["b"].timestamp(), 2), r["hop"]] for r in changes]
     return body
 
 
