@@ -65,15 +65,25 @@ def _process_counts() -> tuple[int, int]:
     return total, zombies
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    # Some browsers and tools request /favicon.ico directly; serve the PNG version
+    return FileResponse("frontend/icons/favicon-32.png", media_type="image/png")
+
+
 @app.get("/health")
 async def health():
-    """Liveness + data-collection health. Returns 503 when collection looks stuck.
+    """Liveness + data-collection health.
 
-    "degraded" if any active target hasn't recorded a sweep in max(30s, 5x its interval),
-    the supervisor loop has stalled, or zombie processes are piling up.
+    503 "degraded" only for app-wide problems: the supervisor loop stalled, zombie
+    processes piling up, or *no* target collecting data. A single target with no recent
+    data (e.g. a typo'd hostname, or a host that's down) is a per-target issue: it's listed
+    under "warnings" with status "warning", but stays HTTP 200 so one bad target doesn't mark
+    the whole container unhealthy. "Stale" means no sweep in max(30s, 5x its interval).
     """
     now = time.time()
     problems: list[str] = []
+    warnings: list[str] = []
 
     sup_age = None if trace_manager.supervisor_ok_at is None else round(now - trace_manager.supervisor_ok_at, 1)
     if sup_age is None or sup_age > 30:
@@ -99,8 +109,10 @@ async def health():
     # While paused (kill switch) no data is expected, so stale targets aren't a problem
     if not trace_manager.paused and now - started_at > 60:  # give workers a minute to start
         stale_hosts = [t["host"] for t in targets_out if t["stale"]]
-        if stale_hosts:
-            problems.append("no recent data for: " + ", ".join(stale_hosts))
+        if stale_hosts and len(stale_hosts) == len(targets_out):
+            problems.append("no target is collecting data: " + ", ".join(stale_hosts))
+        elif stale_hosts:
+            warnings.append("no recent data for: " + ", ".join(stale_hosts))
 
     total_procs, zombies = _process_counts()
     if zombies > 50:
@@ -108,9 +120,15 @@ async def health():
 
     pool = db.pool
     body = {
-        "status": "degraded" if problems else ("paused" if trace_manager.paused else "ok"),
+        "status": (
+            "degraded" if problems
+            else "paused" if trace_manager.paused
+            else "warning" if warnings
+            else "ok"
+        ),
         "polling_paused": trace_manager.paused,
         "problems": problems,
+        "warnings": warnings,
         "supervisor_seconds_since_ok": sup_age,
         "targets": targets_out,
         "processes": {"total": total_procs, "zombies": zombies},

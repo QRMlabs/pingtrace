@@ -87,6 +87,7 @@ since we're using nginx, is there a way I can roll a TLS cert so we can use http
 Things that used to be on the lists above and are now done, newest first. Each one has a commit ID (`git show <id>` to see it). The [CHANGELOG](CHANGELOG.md) has the full details.
 
 #### Wish list
+- **Favicon**: the ◉ logo as the browser tab icon. It turns red while polling is stopped.
 - **Configurable Postgres host port**: optional, off by default, set from `.env`. See "connecting to the database from the host" below. (`ee6f9f8`)
 - **Kill switch**: click the ◉ logo dot to stop or resume all polling. It survives restarts. See "stopping all polling" below. (`c83a09c`)
 - **Longer and custom time ranges**:
@@ -108,6 +109,7 @@ Things that used to be on the lists above and are now done, newest first. Each o
 - **Control over the containers**: DB user, password, and name, web port and bind address, max hops, `mtr` timeout, pool size, and container name prefix are all set in `.env`. See "configure" below. (`2d9e521`)
 
 #### Problems fixed
+- **One bad target made the whole container `unhealthy`**: e.g. a typo'd hostname or a host that's down. Now `/health` lists it under `warnings` with status `"warning"` (still HTTP 200). It only returns 503 for app-wide problems: nothing collecting at all, the supervisor stalled, or leftover processes piling up.
 - **Wrong loss on destination graphs**:
   - Outages didn't show as loss at all.
   - Overview briefly graphed an intermediate router as the destination (the "lots of red, then it goes away" effect).
@@ -177,7 +179,7 @@ use your browser! http://127.0.0.1:8080 if you're running it locally on a docker
 
 ### stopping all polling (kill switch)
 Click the pulsing **◉** dot next to PINGTRACE in the top-left corner to stop all pinging and tracing at once. Your targets aren't deleted.
-- **Stopped:** the dot turns solid red, "not polling" appears under the name, and the countdown shows "polling stopped".
+- **Stopped:** the dot turns solid red, "not polling" appears under the name, the countdown shows "polling stopped", and the browser tab icon turns red too.
 - **Resuming:** click the dot again.
 - **It sticks:** the setting is saved in the database, so it survives page reloads and container restarts, and every open browser shows the same state.
 - **Health:** while stopped, `/health` reports `"status": "paused"` (still HTTP 200), so the container doesn't show as unhealthy.
