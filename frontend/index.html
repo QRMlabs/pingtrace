@@ -38,12 +38,19 @@
         <option value="600">Every 600s</option>
       </select>
 
-      <select id="windowSelect" title="Time Window">
+      <select id="windowSelect" title="Time range">
         <option value="5">Last 5m</option>
         <option value="15" selected>Last 15m</option>
         <option value="60">Last 1h</option>
         <option value="360">Last 6h</option>
         <option value="1440">Last 24h</option>
+        <option value="2880">Last 2 days</option>
+        <option value="7200">Last 5 days</option>
+        <option value="10080">Last 7 days</option>
+        <!-- Filled in by app.js with the custom/absolute range currently applied -->
+        <option value="applied" id="appliedRangeOption" hidden></option>
+        <option value="custom">Custom…</option>
+        <option value="absolute">Absolute…</option>
       </select>
 
       <div class="segmented" id="viewSwitcher">
@@ -127,6 +134,49 @@
       <tbody id="terminalTableBody"></tbody>
     </table>
   </main>
+
+  <!-- Custom live range: "last N units" -->
+  <dialog id="customRangeDialog" class="range-dialog">
+    <form method="dialog">
+      <h3>Custom range</h3>
+      <p class="dialog-hint">Show the last…</p>
+      <div class="dialog-row">
+        <input type="number" id="customAmount" min="1" step="1" value="3" required />
+        <select id="customUnit">
+          <option value="1">minutes</option>
+          <option value="60">hours</option>
+          <option value="1440" selected>days</option>
+          <option value="10080">weeks</option>
+          <option value="43200">months (30 days)</option>
+          <option value="525600">years (365 days)</option>
+        </select>
+      </div>
+      <p class="dialog-warning" id="customWarning"></p>
+      <div class="dialog-actions">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="apply" class="primary" id="customApply">Apply</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Absolute range: fixed start/end, static (not live-updating) -->
+  <dialog id="absoluteRangeDialog" class="range-dialog">
+    <form method="dialog">
+      <h3>Absolute range</h3>
+      <p class="dialog-hint">Local time, <span class="mono">YYYY/MM/DD HH:MM:SS</span>. Graphs show this range and stop live-updating.</p>
+      <label class="dialog-field">Start
+        <input type="text" id="absStart" class="mono" placeholder="2026/11/27 08:00:00" autocomplete="off" />
+      </label>
+      <label class="dialog-field">End
+        <input type="text" id="absEnd" class="mono" placeholder="2026/11/27 09:00:00" autocomplete="off" />
+      </label>
+      <p class="dialog-warning" id="absWarning"></p>
+      <div class="dialog-actions">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="apply" class="primary" id="absApply">Apply</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/static/app.js"></script>
 </body>

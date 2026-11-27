@@ -345,6 +345,101 @@ tr.selected {
   border-color: var(--accent);
 }
 
+/* Pop-out button on graph cards */
+.chart-card-header .chart-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.popout-btn {
+  padding: 0 6px;
+  font-size: 13px;
+  line-height: 18px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.popout-btn:hover {
+  color: var(--accent);
+}
+
+/* Pop-out window: just the one graph, filling the window */
+body.popout .topbar,
+body.popout #tablePanel,
+body.popout #panelResizer,
+body.popout #autoScaleLabel,
+body.popout #terminalWorkspace {
+  display: none !important;
+}
+
+/* Range dialogs (Custom / Absolute) */
+.range-dialog {
+  margin: auto;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 16px 18px;
+  min-width: 340px;
+}
+
+.range-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.range-dialog h3 {
+  font-size: 14px;
+  margin-bottom: 8px;
+  color: var(--accent);
+}
+
+.dialog-hint {
+  color: var(--text-secondary);
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.dialog-row {
+  display: flex;
+  gap: 8px;
+}
+
+.dialog-row input {
+  width: 90px;
+}
+
+.dialog-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  color: var(--text-secondary);
+}
+
+.dialog-field input {
+  width: 190px;
+}
+
+.dialog-warning {
+  min-height: 16px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--cur-marker);
+}
+
+.dialog-warning.error {
+  color: var(--down-color);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 /* Draggable divider between the hop table and the graphs (Selectable view) */
 .panel-resizer {
   flex: 0 0 6px;

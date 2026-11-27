@@ -34,6 +34,7 @@ services:
       PINGTRACE_MAX_HOPS: ${PINGTRACE_MAX_HOPS:-30}
       PINGTRACE_MTR_TIMEOUT: ${PINGTRACE_MTR_TIMEOUT:-10}
       PINGTRACE_DB_POOL_SIZE: ${PINGTRACE_DB_POOL_SIZE:-10}
+      PINGTRACE_RETENTION_DAYS: ${PINGTRACE_RETENTION_DAYS:-90}
     healthcheck:
       # Marks the container "unhealthy" in `docker ps` when data collection is stuck.
       # (Docker doesn't restart unhealthy containers on its own.)

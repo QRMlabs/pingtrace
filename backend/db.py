@@ -1,6 +1,17 @@
+import asyncio
+import logging
 import os
 from datetime import datetime, timezone
 import asyncpg
+
+logger = logging.getLogger("pingtrace.db")
+
+# How long raw samples (and the 1-minute rollup) are kept. Minimum 7 days: the rollup's
+# refresh policy looks back 3 days, which TimescaleDB requires to be inside retention.
+RETENTION_DAYS = max(7, int(os.getenv("PINGTRACE_RETENTION_DAYS", "90")))
+
+# Set once the 1-minute rollup (continuous aggregate) exists; long ranges read from it
+ROLLUP_READY = False
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -32,7 +43,101 @@ async def init_pool() -> asyncpg.Pool:
         async with pool.acquire() as conn:
             for stmt in MIGRATIONS:
                 await conn.execute(stmt)
+            try:
+                await _setup_timeseries(conn)
+            except Exception as exc:
+                # Long ranges fall back to raw samples (slower) if this fails
+                logger.error("Time-series setup (retention/compression/rollup) failed: %s", exc)
     return pool
+
+
+async def _setup_timeseries(conn) -> None:
+    """Retention, compression and the 1-minute rollup for ping_samples. Idempotent.
+
+    - Retention: keep RETENTION_DAYS (PINGTRACE_RETENTION_DAYS, default 90).
+    - Compression: chunks older than 1 day are compressed by TimescaleDB, typically
+      to a tenth of their size or less. That's what makes multi-week retention affordable
+      at 1-second polling (~1.3M rows per target per day uncompressed).
+    - Rollup: ping_samples_1m is a continuous aggregate (per minute, per target, per hop)
+      that TimescaleDB keeps up to date. Ranges long enough for minute-or-coarser buckets
+      read from it instead of scanning millions of raw rows. Real-time aggregation is on,
+      so the newest minutes (not yet materialized) are computed from raw data on the fly.
+    """
+    global ROLLUP_READY
+    days = RETENTION_DAYS
+
+    await conn.execute("SELECT remove_retention_policy('ping_samples', if_exists => TRUE)")
+    await conn.execute(f"SELECT add_retention_policy('ping_samples', INTERVAL '{days} days')")
+    # Day-sized chunks so compression and retention work at day granularity (new chunks only)
+    await conn.execute("SELECT set_chunk_time_interval('ping_samples', INTERVAL '1 day')")
+
+    compressed = await conn.fetchval(
+        "SELECT compression_enabled FROM timescaledb_information.hypertables "
+        "WHERE hypertable_name = 'ping_samples'"
+    )
+    if not compressed:
+        await conn.execute(
+            "ALTER TABLE ping_samples SET (timescaledb.compress, "
+            "timescaledb.compress_segmentby = 'target_id, hop_number', "
+            "timescaledb.compress_orderby = 'time DESC')"
+        )
+    await conn.execute(
+        "SELECT add_compression_policy('ping_samples', INTERVAL '1 day', if_not_exists => TRUE)"
+    )
+
+    rollup_exists = await conn.fetchval(
+        "SELECT 1 FROM timescaledb_information.continuous_aggregates WHERE view_name = 'ping_samples_1m'"
+    )
+    if not rollup_exists:
+        await conn.execute(
+            """
+            CREATE MATERIALIZED VIEW ping_samples_1m
+            WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
+            SELECT
+                time_bucket(INTERVAL '1 minute', time) AS bucket,
+                target_id,
+                hop_number,
+                is_dest,
+                COUNT(*) AS n,
+                SUM(CASE WHEN rtt_ms IS NULL THEN 1 ELSE 0 END) AS drops,
+                COUNT(rtt_ms) AS rtt_n,
+                SUM(rtt_ms) AS rtt_sum,
+                SUM(rtt_ms * rtt_ms) AS rtt_sumsq,
+                MIN(rtt_ms) AS rtt_min,
+                MAX(rtt_ms) AS rtt_max
+            FROM ping_samples
+            GROUP BY 1, 2, 3, 4
+            WITH NO DATA
+            """
+        )
+        await conn.execute(
+            "SELECT add_continuous_aggregate_policy('ping_samples_1m', "
+            "start_offset => INTERVAL '3 days', end_offset => INTERVAL '2 minutes', "
+            "schedule_interval => INTERVAL '1 minute')"
+        )
+        # Materialize existing history in the background (can take a while on a big
+        # database). Until it finishes, real-time aggregation covers it from raw data.
+        asyncio.get_running_loop().create_task(_backfill_rollup())
+    await conn.execute("SELECT remove_retention_policy('ping_samples_1m', if_exists => TRUE)")
+    await conn.execute(f"SELECT add_retention_policy('ping_samples_1m', INTERVAL '{days} days')")
+    ROLLUP_READY = True
+    logger.info("Time-series ready: retention %s days, compression after 1 day, 1-minute rollup", days)
+
+
+async def _backfill_rollup() -> None:
+    try:
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            logger.info("Backfilling 1-minute rollup from existing history...")
+            await conn.execute(
+                "CALL refresh_continuous_aggregate('ping_samples_1m', NULL, NOW() - INTERVAL '2 minutes')",
+                timeout=None,
+            )
+            logger.info("1-minute rollup backfill complete")
+        finally:
+            await conn.close()
+    except Exception as exc:
+        logger.error("Rollup backfill failed (graphs still work, just slower): %s", exc)
 
 
 async def close_pool() -> None:
