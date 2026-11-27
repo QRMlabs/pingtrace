@@ -1,4 +1,6 @@
 import asyncio
+import glob
+import hashlib
 import logging
 import math
 import os
@@ -261,9 +263,39 @@ async def set_polling(payload: PollingUpdate):
     return await get_polling()
 
 
+# --- "Restart needed" detection --------------------------------------------------
+# The backend code is mounted into the container, but Python only loads it at startup.
+# After a `git pull`, the browser gets the new frontend straight away while this process
+# keeps running the old backend, which half-works in confusing ways. Fingerprint the
+# backend code as loaded, and report when the files on disk no longer match.
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _code_fingerprint() -> str:
+    h = hashlib.sha256()
+    for path in sorted(glob.glob(os.path.join(BACKEND_DIR, "*.py"))):
+        try:
+            with open(path, "rb") as f:
+                h.update(os.path.basename(path).encode() + b"\0" + f.read())
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+CODE_FINGERPRINT_AT_START = _code_fingerprint()
+_fingerprint_cache = {"at": 0.0, "value": CODE_FINGERPRINT_AT_START}
+
+
+def restart_needed() -> bool:
+    now = time.time()
+    if now - _fingerprint_cache["at"] > 5:  # re-read the files at most every 5s
+        _fingerprint_cache.update(at=now, value=_code_fingerprint())
+    return _fingerprint_cache["value"] != CODE_FINGERPRINT_AT_START
+
+
 @app.get("/api/config")
 async def get_config():
-    return {"retention_days": db.RETENTION_DAYS}
+    return {"retention_days": db.RETENTION_DAYS, "restart_needed": restart_needed()}
 
 
 def _stats_sql(use_rollup: bool) -> str:

@@ -12,6 +12,21 @@ A commit can't contain its own ID, so changelog updates are committed separately
 
 ---
 
+## 2026-11-27 14:19:00 -0500: Track hops by router; route-change markers and highlighted IPs
+
+- **Branch:** `20261127-cleanups`
+- **Commit:** `pending`
+- **Author:** n8cn, with Claude Opus 5.5 (Claude Code)
+
+### Fixed
+- **Moved documentation into the `docs` folder** Because that's where they should be.
+  - **made `Initial Design and Issues.md`** file to hold all the info I documented before having a `CHANGELOG.md` file.
+  - **cleaned up my diatribe** moved "the story of my life" into `just-why.md` because nobody will care.
+  - **`README.md` is now something someone MIGHT actually read and get help from.** There's a site that takes online recipes, removes the 18 page story about where it came from, all the fluff and pictures, and gives you an ingredient list and short, concise instructions. I still haven't done that, but at least `README.md` is less like a story from long ago senility and a general push toward making this work, even though I strongly suggest nobody try to use this. Ever.
+
+
+---
+
 ## 2026-11-27 13:14:19 -0500: Track hops by router; route-change markers and highlighted IPs
 
 - **Branch:** `20261127-router-identity` (built on `20261127-health-favicon`)
