@@ -510,16 +510,18 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   ctx.rect(padL, padT, plotW, plotH);
   ctx.clip();
 
-  // Packet Loss vertical red bars
-  const intervalSec = target?.interval_sec || 1;
-  const barW = Math.max(2, (intervalSec / windowSec) * plotW);
+  // Packet Loss vertical red bars: one per bucket, exactly as wide as the bucket's time
+  // slice, with height = share of probes lost in it. (Previously each bar was at least 2px
+  // wide even for 1-sample buckets, so single drops looked like solid walls of loss.)
+  const bucketSec = seriesData.bucketSec || target?.interval_sec || 1;
+  const barW = Math.max(1, (bucketSec / windowSec) * plotW);
   ctx.fillStyle = lossColor;
   for (let i = 0; i < pls.length; i++) {
     if (pls[i] > 0 && times[i] >= startSec) {
       const x = xForTime(times[i]);
       const barH = (pls[i] / 100) * plotH;
       ctx.globalAlpha = 0.45;
-      ctx.fillRect(x - barW / 2, padT + plotH - barH, barW, barH);
+      ctx.fillRect(x, padT + plotH - barH, barW, barH);
       ctx.globalAlpha = 1.0;
     }
   }
@@ -612,6 +614,18 @@ function renderChartCards(items) {
   redrawCharts();
 }
 
+// Graph plot width in px (card content minus the canvas's axis-label margins). Sent as
+// max_points so the server returns about one bucket per pixel column.
+function chartPlotPoints() {
+  const w = $("chartsContainer").clientWidth || $("chartsPanel").clientWidth || 1200;
+  return Math.max(200, Math.floor(w - 24 - 94));
+}
+
+// Attach the bucket size to a series so the loss bars can be drawn at the right width
+function withBucket(series, hist) {
+  return series ? { ...series, bucketSec: hist.bucket_sec } : series;
+}
+
 function noteServerTime(hist) {
   if (hist && hist.server_time) serverClockOffsetSec = Date.now() / 1000 - hist.server_time;
 }
@@ -632,7 +646,9 @@ async function refreshChartsNow() {
   }
   emptyMsg.classList.add("hidden");
 
-  const res = await apiFetch(`/api/targets/${targetId}/history?window_minutes=${windowMinutes}`);
+  const res = await apiFetch(
+    `/api/targets/${targetId}/history?window_minutes=${windowMinutes}&max_points=${chartPlotPoints()}`
+  );
   if (!res.ok) return;
   const hist = await res.json();
   // The view or target may have changed while we were waiting
@@ -646,7 +662,7 @@ async function refreshChartsNow() {
     .map((hopNum) => ({
       key: `t${targetId}-h${hopNum}`,
       title: `Hop #${hopNum} — Latency (ms) & Packet Loss (%)`,
-      series: hist.hops[hopNum],
+      series: withBucket(hist.hops[hopNum], hist),
       target,
       asOf: hist.server_time,
     }));
@@ -665,16 +681,18 @@ function overviewFetcher(targetId) {
       targetId,
       coalesce(async function fetchOverviewTarget() {
         const res = await apiFetch(
-          `/api/targets/${targetId}/history?window_minutes=${windowMinutes}&dest_only=true`
+          `/api/targets/${targetId}/history?window_minutes=${windowMinutes}&dest_only=true` +
+            `&max_points=${chartPlotPoints()}`
         );
         if (!res.ok) return;
         const hist = await res.json();
         noteServerTime(hist);
-        const hopNums = Object.keys(hist.hops).map(Number);
-        const destHop = hopNums.length ? Math.max(...hopNums) : null;
+        // dest_only returns one series under key 0 (the destination's samples wherever the
+        // route put it), plus dest_hop = where the destination is right now
+        const series = hist.hops["0"] || null;
         overviewCache.set(targetId, {
-          series: destHop != null ? hist.hops[destHop] : null,
-          destHop,
+          series: withBucket(series, hist),
+          destHop: series ? hist.dest_hop : null,
           asOf: hist.server_time,
         });
         if (currentView === "overview") renderOverview();

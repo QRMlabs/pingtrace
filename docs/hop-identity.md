@@ -1,6 +1,12 @@
 # Hop identity: why graphs can show the wrong router when a path changes
 
-Status: **open, not yet implemented**. This note records what was observed, why it happens, and the options considered.
+Status: **partly done.** The destination is handled; every other hop is still identified by position. This note records what was observed, why it happens, and the options considered.
+
+**Done (2026-11-27, branch `20261127-loss-accuracy`):**
+- Each sweep's destination sample is flagged (`ping_samples.is_dest`) when it's recorded. Overview reads the destination series by that flag, so it follows the destination when the route changes length.
+- Truncated mtr reports are filled in. When mtr stops early (e.g. during an outage it reports hops 1–2 plus `3:???`), the missing hops up to the known destination are recorded as drops. The path is only treated as shorter when the destination actually answers at a lower hop. Before this, outages left the destination with no samples at all, so they didn't show as loss, and Overview briefly graphed an intermediate router as if it were the destination.
+
+**Still open:** option B below for intermediate hops and for Selectable's per-hop graphs, which are still grouped by position.
 
 ## What was observed
 

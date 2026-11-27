@@ -269,6 +269,10 @@ async def get_all_states():
     return results
 
 
+# Bucket sizes (seconds) the history endpoint snaps to when sizing by max_points
+NICE_BUCKETS_SEC = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400]
+
+
 @app.get("/api/targets/{target_id}/history")
 async def get_target_history(
     target_id: int, window_minutes: int = 15, max_points: int | None = None, dest_only: bool = False
@@ -283,23 +287,34 @@ async def get_target_history(
     # Dynamically bucket data if viewing > 60 minutes so charts stay snappy
     bucket_sec = 0.5 if window_minutes <= 15 else (1 if window_minutes <= 60 else (10 if window_minutes <= 360 else 60))
     if max_points and max_points > 0:
-        bucket_sec = max(bucket_sec, math.ceil(window_minutes * 60 / max_points))
+        # Pick a bucket so the series has at most ~max_points points. The graphs pass their
+        # plot width in pixels, so each pixel column shows the real share of probes lost in
+        # that slice of time (instead of single 1-sample drops drawn as full-height bars).
+        wanted = window_minutes * 60 / max_points
+        bucket_sec = next((b for b in NICE_BUCKETS_SEC if b >= wanted), math.ceil(wanted))
 
     rows = await p.fetch(
         """
         SELECT
             time_bucket(($1 || ' seconds')::interval, time) AS bucket,
-            hop_number,
+            -- dest_only: one series, even if the route moved the destination between hops
+            CASE WHEN $4::boolean THEN 0 ELSE hop_number END AS hop_number,
             AVG(rtt_ms) AS rtt_ms,
             (COUNT(*) FILTER (WHERE rtt_ms IS NULL)::float / GREATEST(COUNT(*), 1)) * 100.0 AS pl_pct
         FROM ping_samples
         WHERE target_id = $2
           AND time >= NOW() - ($3 || ' minutes')::interval
-          AND (NOT $4::boolean OR hop_number = (
-              SELECT MAX(hop_number) FROM hop_states WHERE target_id = $2
-          ))
-        GROUP BY bucket, hop_number
-        ORDER BY bucket ASC, hop_number ASC
+          AND (
+              NOT $4::boolean
+              -- destination samples are flagged when recorded, wherever the path put them
+              OR is_dest
+              -- rows from before the flag existed: fall back to the current last hop
+              OR (is_dest IS NULL AND hop_number = (
+                  SELECT MAX(hop_number) FROM hop_states WHERE target_id = $2
+              ))
+          )
+        GROUP BY 1, 2
+        ORDER BY 1 ASC, 2 ASC
         """,
         str(bucket_sec),
         target_id,
@@ -318,7 +333,18 @@ async def get_target_history(
 
     # server_time lets the browser anchor the chart X-axis to the server's clock, so a skewed
     # container/VM clock (e.g. podman machine after laptop sleep) can't push all data off-chart.
-    return {"target_id": target_id, "server_time": time.time(), "hops": by_hop}
+    body = {
+        "target_id": target_id,
+        "server_time": time.time(),
+        "bucket_sec": bucket_sec,
+        "hops": by_hop,
+    }
+    if dest_only:
+        # Series is returned under key 0; report where the destination currently is
+        body["dest_hop"] = await p.fetchval(
+            "SELECT MAX(hop_number) FROM hop_states WHERE target_id = $1", target_id
+        )
+    return body
 
 
 @app.websocket("/ws/live")
