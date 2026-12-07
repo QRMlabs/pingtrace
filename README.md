@@ -19,10 +19,10 @@ It has Themes!  Claude wrote me four, but you can add more (CSS).
 
 ## How do I make it work?
 
-### clone
+### 1. clone
 clone the repo
 
-### configure (optional, but please at least change the password)
+### 2. configure (optional, but please at least change the password)
 Settings live in a `.env` file next to `compose.yml`. Start from the example:
 
 ```sh
@@ -64,16 +64,16 @@ Then run `docker compose up -d` and connect with e.g. `psql -h 127.0.0.1 -p 5433
 
 If you previously added a `ports:` mapping to the `db` service in `compose.yml` by hand, remove it, or `git pull` may conflict and the two mappings will clash.
 
-### build
+### 3. build / start
 docker compose up -d
 
 ## How do I use it?
 
-### use
+### 1. go browsing
 use your browser! http://127.0.0.1:8080 if you're running it locally on a docker (or whatever `PINGTRACE_PORT` you set). If you put this somewhere else, edit the URL to suit your needs.
 
 
-### updating
+### 2. updating
 To update to the latest version:
 
 ```sh
@@ -90,7 +90,7 @@ Notes:
 - If you changed `COMPOSE_PROJECT_NAME`, the container is called `<that name>-app` instead of `pingtrace-app`. `docker compose restart app` works with any name.
 - The first start after an update may run one-time database upgrades in the background. Check `docker logs pingtrace-app` for progress, and see the [CHANGELOG](CHANGELOG.md) for what changed.
 
-### stopping all polling (kill switch)
+### 3. stopping all polling (kill switch)
 Click the pulsing **◉** dot next to PINGTRACE in the top-left corner to stop all pinging and tracing at once. Your targets aren't deleted.
 - **Stopped:** the dot turns solid red, "not polling" appears under the name, the countdown shows "polling stopped", and the browser tab icon turns red too.
 - **Resuming:** click the dot again.
@@ -98,7 +98,7 @@ Click the pulsing **◉** dot next to PINGTRACE in the top-left corner to stop a
 - **Health:** while stopped, `/health` reports `"status": "paused"` (still HTTP 200), so the container doesn't show as unhealthy.
 - **From the command line:** `curl -X POST http://127.0.0.1:8080/api/polling -H 'content-type: application/json' -d '{"paused": true}'` (`false` to resume).
 
-### running it behind nginx (or another reverse proxy)
+### 4. running it behind nginx (or another reverse proxy)
 Live updates come through a WebSocket at `/ws/live`. Most reverse proxies don't pass WebSockets through unless you tell them to. If yours doesn't, the page loads fine but nothing refreshes, and the top of the page sits on **`time to update: ◴ reconnecting`**.
 
 For nginx, add a `location /ws/` block inside the same `server { ... }` block that already proxies PingTrace:
@@ -151,6 +151,6 @@ curl -i -N --max-time 3 \
 
 `HTTP/1.1 101 Switching Protocols` means that path works. If the app's own port works but the browser URL doesn't, it's the proxy config. If neither works, check `docker logs --tail 50 pingtrace-app`.
 
-# DO NOT USE THIS.
+# PLEASE DO NOT USE THIS.
 I asked robots to make this, and I have lots of bad ideas and this was just one. For some reason I made robots build it, they did, and even I don't understand it. Sorry. Don't use it. It might break your stuff.
 

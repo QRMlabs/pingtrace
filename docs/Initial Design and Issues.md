@@ -1,20 +1,19 @@
 
-
-
-### Issues encountered prior to the first release and some notes
-#### sampling time and graphing time
-The very first thing I had an issue with was that I wanted sub-second polling options. Not like "pingflood tool" level but .5s (at least for now). MTR could do that, but the graph wasn't updating. We tweaked lots of things, including MTR and it putting data into the db, and finally we have something close to real-time at the .5s polling rate. Right now anything less than that with a ton of hops takes "longer than .5s to complete, store, and iterate on" so the visualizer graphs kinda don't show the data right away, but that's something we can fix later. 1s seems nice. 5s and later are EXACTLY what I wanted to be able to point this tool at a group of targets and see if there is loss over an hour or five. 
-
-**Update:** fixed. It turned out every target was really updating about every 5 seconds whatever its interval, because each `mtr` run waited out a 5-second grace period. 0.5s and 1s now really update at 0.5s and 1s. See "Implemented changes / fixes" below.
-
-#### all hops weren't being traced
-This seems to happen on my mac using podman, but not under linux/docker. so it's probably one of those things that when I ask someone else about all they can say is "well there's your problem - macs suck." so. I guess that's that, eh?  Seriously I did end up changing how mtr polls and made some permissions changes in the container to facilitate it, but I guess there are real limitations depending on the platform you deploy on, so be aware of that, or help me fix it some time. :) In any case, I have noticed that sometimes it works alright on the mac, sometimes it does not. I don't see that under linux. neat. 
+## Where are we at?
 
 ### Known Issues
-#### the thing above where all hops might not get metrics graphed
-as above.
+#### 1. all hops might not get metrics graphed
+This seems to happen on my mac using podman, but not under linux/docker. so it's probably one of those things that when I ask someone else about all they can say is "well there's your problem - macs suck." so. I guess that's that, eh?  Seriously I did end up changing how mtr polls and made some permissions changes in the container to facilitate it, but I guess there are real limitations depending on the platform you deploy on, so be aware of that, or help me fix it some time. :) In any case, I have noticed that sometimes it works alright on the mac, sometimes it does not. I don't see that under linux. neat. 
 
-### Things I want to do
+#### 2. will it ever stop? yo, i don't know.
+
+I've had four test targets pinging for a few days now, and I went to remove one (with the X) and ... it didn't delete. I went to the selectable and trace view... same issue. So that needs to be fixed. Would be nice if it worked with the dropdown/X from the summary and NOC views also, anyway. 
+
+I destroyed both docker images and cache and confirmed that it still builds with nothing. but that's a pretty defcon-level workaround. I'll prioritize this. meaning i will probably never get to it.
+
+---
+
+### Things I want to do / Feature List
 #### Sessions
 Right now this is great for ad-hoc, because I can build it, use it, and destory it when I'm done. Mission accomplished. But what if I put this on an internal server and my friend Bob wants to monitor the yahoo stocks page? well if he adds it, I see it also. I might not want to. Seems like this is a good case for sessionizing things.
 
@@ -33,10 +32,11 @@ In Trace View, let me check boxes on hops across *any* of the displayed targets 
 - Each graph's title needs to say which target it belongs to.
 - Should follow routers like Selectable does (pinned by router, not hop position), and remember the checked hops per target.
 
+---
 ### Implemented changes / fixes
 Things that used to be on the lists above and are now done, newest first. Each one has a commit ID (`git show <id>` to see it). The [CHANGELOG](CHANGELOG.md) has the full details.
 
-#### Wish list
+#### Wish list items completed:
 - **Route-change tracking**: the IP of any hop whose router has changed since the target was added is shown in a distinct blue-violet in Selectable, Trace View, and NOC. Hovering shows how many changes, the last one, and which routers were seen. Graphs get thin vertical markers wherever the route changed at or before that hop.
 - **Favicon**: the ◉ logo as the browser tab icon. It turns red while polling is stopped.
 - **Configurable Postgres host port**: optional, off by default, set from `.env`. See "connecting to the database from the host" below. (`ee6f9f8`)
@@ -59,7 +59,7 @@ Things that used to be on the lists above and are now done, newest first. Each o
 - **Uniform, compact line spacing** in every view, with the ASCII tree lines connecting. (`7706194`)
 - **Control over the containers**: DB user, password, and name, web port and bind address, max hops, `mtr` timeout, pool size, and container name prefix are all set in `.env`. See "configure" below. (`2d9e521`)
 
-#### Problems fixed
+#### Problems fixed:
 - **Graphs could show the wrong router when the path changed**: hops were tracked by position, so when a router appeared or disappeared partway along the route, graphs and selections picked up a neighboring router's data. Hops are now tracked by router, so checkmarks and graphs follow it. Unanswered probes count against the router last seen at that position, so rows no longer flicker to `???`. Details: [docs/hop-identity.md](docs/hop-identity.md).
 - **One bad target made the whole container `unhealthy`**: e.g. a typo'd hostname or a host that's down. Now `/health` lists it under `warnings` with status `"warning"` (still HTTP 200). It only returns 503 for app-wide problems: nothing collecting at all, the supervisor stalled, or leftover processes piling up.
 - **Wrong loss on destination graphs**:
@@ -76,3 +76,15 @@ Things that used to be on the lists above and are now done, newest first. Each o
 #### Docs added
 - **Running behind nginx**: the WebSocket proxy settings needed for live updates. (`3a9b5bf`)
 
+---
+
+## Where we started - Historic Starting Point
+
+### Issues encountered prior to the first release and some notes
+#### sampling time and graphing time
+The very first thing I had an issue with was that I wanted sub-second polling options. Not like "pingflood tool" level but .5s (at least for now). MTR could do that, but the graph wasn't updating. We tweaked lots of things, including MTR and it putting data into the db, and finally we have something close to real-time at the .5s polling rate. Right now anything less than that with a ton of hops takes "longer than .5s to complete, store, and iterate on" so the visualizer graphs kinda don't show the data right away, but that's something we can fix later. 1s seems nice. 5s and later are EXACTLY what I wanted to be able to point this tool at a group of targets and see if there is loss over an hour or five. 
+
+**Update:** fixed. It turned out every target was really updating about every 5 seconds whatever its interval, because each `mtr` run waited out a 5-second grace period. 0.5s and 1s now really update at 0.5s and 1s. See "Implemented changes / fixes" below.
+
+#### all hops weren't being traced
+This seems to happen on my mac using podman, but not under linux/docker. so it's probably one of those things that when I ask someone else about all they can say is "well there's your problem - macs suck." so. I guess that's that, eh?  Seriously I did end up changing how mtr polls and made some permissions changes in the container to facilitate it, but I guess there are real limitations depending on the platform you deploy on, so be aware of that, or help me fix it some time. :) In any case, I have noticed that sometimes it works alright on the mac, sometimes it does not. I don't see that under linux. neat. 
