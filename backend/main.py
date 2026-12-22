@@ -1,9 +1,11 @@
 import asyncio
 import glob
 import hashlib
+import ipaddress
 import logging
 import math
 import os
+import socket
 import time
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
@@ -169,6 +171,40 @@ async def list_targets():
     return [dict(r) for r in rows]
 
 
+DNS_CHECK_TIMEOUT = 10.0  # seconds; the UI allows 20s for the add request
+
+
+async def _check_resolves(host: str) -> None:
+    """Refuse hostnames that don't resolve, so a typo isn't added and polled forever.
+    IP addresses are taken as-is.
+
+    IPv4 and IPv6 are looked up separately: with some resolvers (e.g. Docker forwarding to
+    Tailscale's MagicDNS) the AAAA query for a missing name fails as "temporary failure"
+    while the A query gets a proper "not found", and a combined lookup reports the former.
+    """
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    loop = asyncio.get_running_loop()
+    lookups = [loop.getaddrinfo(host, None, family=f) for f in (socket.AF_INET, socket.AF_INET6)]
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*lookups, return_exceptions=True), timeout=DNS_CHECK_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=422, detail=f"DNS lookup timed out for {host}")
+    errors = [r for r in results if isinstance(r, BaseException)]
+    if len(errors) < len(results):
+        return  # resolved for at least one address family
+    not_found = {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}
+    if any(isinstance(e, socket.gaierror) and e.errno in not_found for e in errors):
+        raise HTTPException(status_code=422, detail=f"NXDOMAIN: {host} does not resolve")
+    reason = next((e.strerror for e in errors if isinstance(e, socket.gaierror)), str(errors[0]))
+    raise HTTPException(status_code=422, detail=f"DNS lookup failed for {host}: {reason}")
+
+
 @app.post("/api/targets", status_code=201)
 async def create_target(payload: TargetCreate):
     p = await db.init_pool()
@@ -178,6 +214,7 @@ async def create_target(payload: TargetCreate):
         raise HTTPException(
             status_code=409, detail=f"{host} is still being removed; try again in a minute"
         )
+    await _check_resolves(host)
     try:
         row = await p.fetchrow(
             """

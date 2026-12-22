@@ -325,16 +325,35 @@ function openAbsoluteRangeDialog() {
   dlg.showModal();
 }
 
+function showAddTargetError(msg) {
+  const el = document.getElementById("addTargetError");
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
+}
+// Editing the host clears a previous error
+document.getElementById("newHostInput").addEventListener("input", () => showAddTargetError(null));
+
 document.getElementById("addTargetBtn").addEventListener("click", async () => {
   const host = document.getElementById("newHostInput").value.trim();
   const alias = document.getElementById("newAliasInput").value.trim();
   if (!host) return;
 
-  const res = await apiFetch("/api/targets", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ host, alias: alias || null }),
-  });
+  const btn = document.getElementById("addTargetBtn");
+  btn.disabled = true; // the backend resolves the hostname first, which can take a moment
+  showAddTargetError(null);
+  let res;
+  try {
+    res = await apiFetch("/api/targets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host, alias: alias || null }),
+    }, 20000); // allow for the backend's DNS check (up to 10s)
+  } catch (err) {
+    showAddTargetError(`Could not add target: ${err.message}`);
+    return;
+  } finally {
+    btn.disabled = false;
+  }
 
   if (res.ok) {
     const created = await res.json();
@@ -344,7 +363,8 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
     await loadTargets();
   } else {
     const body = await res.json().catch(() => ({}));
-    alert(body.detail || `Could not add target (HTTP ${res.status})`);
+    const detail = typeof body.detail === "string" ? body.detail : null; // 422 validation errors are lists
+    showAddTargetError(detail || `Could not add target (HTTP ${res.status})`);
   }
 });
 

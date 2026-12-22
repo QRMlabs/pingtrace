@@ -356,6 +356,13 @@ td.route-changed {
   cursor: help;
 }
 
+.add-target-error {
+  color: var(--down-color);
+  font-size: 12px;
+  font-weight: 700;
+  align-self: center;
+}
+
 .route-legend {
   color: var(--route-changed);
   font-size: 11px;
