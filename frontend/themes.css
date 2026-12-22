@@ -363,8 +363,18 @@ td.route-changed {
   align-self: center;
 }
 
-.route-legend {
-  color: var(--route-changed);
+.pin-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border: 1px solid var(--border-color);
+  border-radius: 3px;
+  color: var(--text-secondary);
+  cursor: help;
+}
+
+.route-legend,
+.endpoint-legend {
   font-size: 11px;
   display: inline-flex;
   align-items: center;
@@ -373,10 +383,26 @@ td.route-changed {
   user-select: none;
 }
 
-.route-legend input {
+.route-legend input,
+.endpoint-legend input {
   margin: 0;
-  accent-color: var(--route-changed);
   cursor: pointer;
+}
+
+.route-legend {
+  color: var(--route-changed);
+}
+
+.route-legend input {
+  accent-color: var(--route-changed);
+}
+
+.endpoint-legend {
+  color: var(--cur-marker);
+}
+
+.endpoint-legend input {
+  accent-color: var(--cur-marker);
 }
 
 .status-up {

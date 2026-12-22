@@ -53,6 +53,21 @@ MIGRATIONS = [
         routers TEXT[] NOT NULL DEFAULT '{}',
         PRIMARY KEY (target_id, hop_number)
     )""",
+    # Sticky DNS pin (see backend/resolve.py): the IP mtr traces for a hostname target, the
+    # full answer from the last lookup, and when that was. NULL for IP-address targets.
+    "ALTER TABLE targets ADD COLUMN IF NOT EXISTS resolved_ip VARCHAR(64)",
+    "ALTER TABLE targets ADD COLUMN IF NOT EXISTS resolved_addrs TEXT[]",
+    "ALTER TABLE targets ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ",
+    # Endpoint changes: the pinned IP moved because DNS stopped returning it. Kept apart
+    # from route_changes so "route changed" means routing, not DNS. Graph markers.
+    """CREATE TABLE IF NOT EXISTS endpoint_changes (
+        time TIMESTAMPTZ NOT NULL,
+        target_id INT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+        old_ip VARCHAR(64),
+        new_ip VARCHAR(64) NOT NULL
+    )""",
+    "SELECT create_hypertable('endpoint_changes', 'time', if_not_exists => TRUE)",
+    "CREATE INDEX IF NOT EXISTS idx_endpoint_changes_target_time ON endpoint_changes (target_id, time DESC)",
     # Small key/value store for app-wide settings (e.g. the polling kill switch)
     """CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
@@ -165,6 +180,8 @@ async def _setup_timeseries(conn) -> None:
     await conn.execute(f"SELECT add_retention_policy('ping_samples_1m', INTERVAL '{days} days')")
     await conn.execute("SELECT remove_retention_policy('route_changes', if_exists => TRUE)")
     await conn.execute(f"SELECT add_retention_policy('route_changes', INTERVAL '{days} days')")
+    await conn.execute("SELECT remove_retention_policy('endpoint_changes', if_exists => TRUE)")
+    await conn.execute(f"SELECT add_retention_policy('endpoint_changes', INTERVAL '{days} days')")
     ROLLUP_READY = True
 
     # One-time: derive route changes from history recorded before they were tracked
@@ -275,7 +292,7 @@ async def get_active_targets() -> list[dict]:
     rows = await p.fetch(
         """
         SELECT id, host, alias, protocol, interval_sec, warn_ms, bad_ms,
-               fail_threshold, recover_threshold
+               fail_threshold, recover_threshold, resolved_ip, resolved_addrs, resolved_at
         FROM targets
         WHERE is_active = TRUE AND NOT deleting
         ORDER BY id ASC
@@ -298,13 +315,37 @@ async def purge_target(target_id: int) -> None:
         # Deleting from compressed chunks decompresses rows; don't let TimescaleDB's
         # per-transaction safety limit abort a big purge (session setting, reset on release)
         await conn.execute("SET timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
-        for table in ("ping_samples", "route_changes", "hop_route_stats", "hop_states"):
+        for table in ("ping_samples", "route_changes", "endpoint_changes", "hop_route_stats", "hop_states"):
             await conn.execute(f"DELETE FROM {table} WHERE target_id = $1", target_id, timeout=PURGE_TIMEOUT)
         # Anything a sweep still in flight wrote meanwhile goes with the cascade here
         await conn.execute(
             "DELETE FROM targets WHERE id = $1 AND deleting", target_id, timeout=PURGE_TIMEOUT
         )
     logger.info("Deleted target_id=%s and its history", target_id)
+
+
+async def save_resolution(target_id: int, ip: str, addrs: list[str], old_ip: str | None) -> None:
+    """Store a DNS lookup's result for a target; if the pin moved, log an endpoint change."""
+    p = await init_pool()
+    async with p.acquire(timeout=10) as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "UPDATE targets SET resolved_ip = $2, resolved_addrs = $3, resolved_at = NOW() WHERE id = $1",
+                target_id, ip, addrs,
+            )
+            if old_ip and old_ip != ip:
+                await conn.execute(
+                    "INSERT INTO endpoint_changes (time, target_id, old_ip, new_ip) VALUES (NOW(), $1, $2, $3)",
+                    target_id, old_ip, ip,
+                )
+                # The old endpoint isn't in the path anymore. If the new one sits at a
+                # different hop, unanswered probes at the old position would keep being
+                # credited to it (see hop identity), leaving a ghost row; forget it.
+                await conn.execute(
+                    "UPDATE hop_states SET ip_address = '???', hostname = NULL "
+                    "WHERE target_id = $1 AND ip_address = $2",
+                    target_id, old_ip,
+                )
 
 
 async def pending_purges() -> list[int]:
@@ -358,7 +399,14 @@ async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
                 if is_drop:
                     ip_addr = prev_ip or "???"
                 elif prev_ip and prev_ip != ip_addr:
-                    await _record_route_change(conn, now, target_id, hop_num, prev_ip, ip_addr)
+                    # At the destination, a switch to the newly pinned IP is an endpoint
+                    # change (already logged in endpoint_changes), not a route change
+                    repinned = hop_num == dest_hop and await conn.fetchval(
+                        "SELECT 1 FROM endpoint_changes WHERE target_id = $1 AND old_ip = $2 AND new_ip = $3 LIMIT 1",
+                        target_id, prev_ip, ip_addr,
+                    )
+                    if not repinned:
+                        await _record_route_change(conn, now, target_id, hop_num, prev_ip, ip_addr)
 
                 if prev is None:
                     status = "DOWN" if is_drop else "UP"

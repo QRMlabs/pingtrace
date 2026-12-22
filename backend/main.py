@@ -1,11 +1,9 @@
 import asyncio
 import glob
 import hashlib
-import ipaddress
 import logging
 import math
 import os
-import socket
 import time
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
@@ -14,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend import db
+from backend import db, resolve
 from backend.worker import trace_manager
 
 # Timestamped app logs (worker start/stop, mtr failures, supervisor errors)
@@ -127,9 +125,11 @@ async def health():
                 "id": tid,
                 "host": t["host"],
                 "interval_sec": t["interval_sec"],
+                "resolved_ip": t.get("resolved_ip"),
                 "seconds_since_last_sweep": age,
                 "stale": stale,
                 "last_error": trace_manager.last_error.get(tid),
+                "dns_error": trace_manager.dns_error.get(tid),
             }
         )
     started_at = getattr(app.state, "started_at", now)
@@ -140,6 +140,8 @@ async def health():
             problems.append("no target is collecting data: " + ", ".join(stale_hosts))
         elif stale_hosts:
             warnings.append("no recent data for: " + ", ".join(stale_hosts))
+    # A failed DNS re-check isn't fatal (the pinned IP is still traced), but worth showing
+    warnings.extend(f"DNS: {msg}" for msg in trace_manager.dns_error.values())
 
     total_procs, zombies = _process_counts()
     if zombies > 50:
@@ -171,38 +173,18 @@ async def list_targets():
     return [dict(r) for r in rows]
 
 
-DNS_CHECK_TIMEOUT = 10.0  # seconds; the UI allows 20s for the add request
-
-
-async def _check_resolves(host: str) -> None:
-    """Refuse hostnames that don't resolve, so a typo isn't added and polled forever.
-    IP addresses are taken as-is.
-
-    IPv4 and IPv6 are looked up separately: with some resolvers (e.g. Docker forwarding to
-    Tailscale's MagicDNS) the AAAA query for a missing name fails as "temporary failure"
-    while the A query gets a proper "not found", and a combined lookup reports the former.
-    """
+async def _resolve_new_target(host: str) -> tuple[str | None, list[str] | None]:
+    """Resolve a hostname being added: refuses names that don't resolve (so a typo isn't
+    added and polled forever) and returns (pin, all addresses) for the sticky pin.
+    IP addresses are taken as-is: (None, None). Takes up to resolve.DNS_TIMEOUT_SEC; the UI
+    allows 20s for the add request."""
+    if resolve.is_ip(host):
+        return None, None
     try:
-        ipaddress.ip_address(host)
-        return
-    except ValueError:
-        pass
-    loop = asyncio.get_running_loop()
-    lookups = [loop.getaddrinfo(host, None, family=f) for f in (socket.AF_INET, socket.AF_INET6)]
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*lookups, return_exceptions=True), timeout=DNS_CHECK_TIMEOUT
-        )
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=422, detail=f"DNS lookup timed out for {host}")
-    errors = [r for r in results if isinstance(r, BaseException)]
-    if len(errors) < len(results):
-        return  # resolved for at least one address family
-    not_found = {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}
-    if any(isinstance(e, socket.gaierror) and e.errno in not_found for e in errors):
-        raise HTTPException(status_code=422, detail=f"NXDOMAIN: {host} does not resolve")
-    reason = next((e.strerror for e in errors if isinstance(e, socket.gaierror)), str(errors[0]))
-    raise HTTPException(status_code=422, detail=f"DNS lookup failed for {host}: {reason}")
+        addrs = await resolve.lookup(host)
+    except resolve.ResolveError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return resolve.choose_pin(addrs, None), addrs
 
 
 @app.post("/api/targets", status_code=201)
@@ -214,12 +196,13 @@ async def create_target(payload: TargetCreate):
         raise HTTPException(
             status_code=409, detail=f"{host} is still being removed; try again in a minute"
         )
-    await _check_resolves(host)
+    resolved_ip, resolved_addrs = await _resolve_new_target(host)
     try:
         row = await p.fetchrow(
             """
-            INSERT INTO targets (host, alias, interval_sec, warn_ms, bad_ms, fail_threshold, recover_threshold)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO targets (host, alias, interval_sec, warn_ms, bad_ms, fail_threshold,
+                                 recover_threshold, resolved_ip, resolved_addrs, resolved_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::varchar, $9::text[], CASE WHEN $8::varchar IS NULL THEN NULL ELSE NOW() END)
             RETURNING *
             """,
             host,
@@ -229,6 +212,8 @@ async def create_target(payload: TargetCreate):
             payload.bad_ms,
             payload.fail_threshold,
             payload.recover_threshold,
+            resolved_ip,
+            resolved_addrs,
         )
         return dict(row)
     except Exception as exc:
@@ -520,7 +505,8 @@ async def get_target_history(
              Also "positions": {key: current hop number} for keys in the path now.
       dest_only=true: just the destination, as "hops" key 0, plus dest_hop.
     Always includes "route_changes": [[bucket_time, lowest hop that changed], ...] for
-    drawing route-change markers.
+    drawing route-change markers, and "endpoint_changes": [[time, old_ip, new_ip], ...]
+    for times the pinned destination IP moved (see backend/resolve.py).
     Buckets of a minute or more are read from the 1-minute rollup.
     """
     if by not in ("hop", "ip"):
@@ -610,6 +596,17 @@ async def get_target_history(
         str(bucket_sec), target_id, start_dt, end_dt,
     )
     body["route_changes"] = [[round(r["b"].timestamp(), 2), r["hop"]] for r in changes]
+    endpoints = await p.fetch(
+        """
+        SELECT time, old_ip, new_ip FROM endpoint_changes
+        WHERE target_id = $1 AND time >= $2 AND time < $3
+        ORDER BY time
+        """,
+        target_id, start_dt, end_dt,
+    )
+    body["endpoint_changes"] = [
+        [round(r["time"].timestamp(), 2), r["old_ip"], r["new_ip"]] for r in endpoints
+    ]
     return body
 
 
