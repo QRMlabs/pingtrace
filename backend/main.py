@@ -17,6 +17,7 @@ from backend.worker import trace_manager
 
 # Timestamped app logs (worker start/stop, mtr failures, supervisor errors)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("pingtrace.api")
 
 
 class TargetCreate(BaseModel):
@@ -29,10 +30,32 @@ class TargetCreate(BaseModel):
     recover_threshold: int = Field(default=2, ge=1, le=20)
 
 
+_purge_tasks: dict[int, asyncio.Task] = {}
+
+
+def _start_purge(target_id: int) -> None:
+    if target_id in _purge_tasks:
+        return
+
+    async def run():
+        try:
+            await db.purge_target(target_id)
+        except Exception as exc:
+            # The target stays hidden and flagged; the purge is retried on next startup
+            logger.error("Deleting target_id=%s failed: %s", target_id, exc)
+        finally:
+            _purge_tasks.pop(target_id, None)
+
+    _purge_tasks[target_id] = asyncio.create_task(run())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.started_at = time.time()
     await db.init_pool()
+    # Finish deleting any target whose purge was cut short by a restart
+    for tid in await db.pending_purges():
+        _start_purge(tid)
     await trace_manager.start()
     yield
     await trace_manager.stop()
@@ -142,7 +165,7 @@ async def health():
 @app.get("/api/targets")
 async def list_targets():
     p = await db.init_pool()
-    rows = await p.fetch("SELECT * FROM targets ORDER BY id ASC")
+    rows = await p.fetch("SELECT * FROM targets WHERE NOT deleting ORDER BY id ASC")
     return [dict(r) for r in rows]
 
 
@@ -151,6 +174,10 @@ async def create_target(payload: TargetCreate):
     p = await db.init_pool()
     host = payload.host.strip()
     alias = payload.alias.strip() if payload.alias else None
+    if await p.fetchval("SELECT 1 FROM targets WHERE host = $1 AND deleting", host):
+        raise HTTPException(
+            status_code=409, detail=f"{host} is still being removed; try again in a minute"
+        )
     try:
         row = await p.fetchrow(
             """
@@ -184,7 +211,7 @@ class TargetUpdate(BaseModel):
 @app.patch("/api/targets/{target_id}")
 async def update_target(target_id: int, payload: TargetUpdate):
     p = await db.init_pool()
-    row = await p.fetchrow("SELECT * FROM targets WHERE id = $1", target_id)
+    row = await p.fetchrow("SELECT * FROM targets WHERE id = $1 AND NOT deleting", target_id)
     if not row:
         raise HTTPException(status_code=404, detail="Target not found")
 
@@ -210,9 +237,12 @@ async def update_target(target_id: int, payload: TargetUpdate):
 @app.delete("/api/targets/{target_id}")
 async def delete_target(target_id: int):
     p = await db.init_pool()
-    res = await p.execute("DELETE FROM targets WHERE id = $1", target_id)
-    if res == "DELETE 0":
+    # Flag it (instant): it leaves the UI, and the supervisor stops its worker within a
+    # second. The history is deleted in the background (see db.purge_target).
+    res = await p.execute("UPDATE targets SET deleting = TRUE WHERE id = $1 AND NOT deleting", target_id)
+    if res == "UPDATE 0":
         raise HTTPException(status_code=404, detail="Target not found")
+    _start_purge(target_id)
     return {"deleted": target_id}
 
 
@@ -415,7 +445,7 @@ async def get_all_states():
         FROM hop_states hs
         JOIN targets t ON t.id = hs.target_id
         LEFT JOIN hop_route_stats rs ON rs.target_id = hs.target_id AND rs.hop_number = hs.hop_number
-        WHERE t.is_active = TRUE
+        WHERE t.is_active = TRUE AND NOT t.deleting
         ORDER BY hs.target_id ASC, hs.hop_number ASC
         """
     )

@@ -338,12 +338,25 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
     document.getElementById("newAliasInput").value = "";
     activeTargetId = created.id;
     await loadTargets();
+  } else {
+    const body = await res.json().catch(() => ({}));
+    alert(body.detail || `Could not add target (HTTP ${res.status})`);
   }
 });
 
 document.getElementById("deleteTargetBtn").addEventListener("click", async () => {
   if (!activeTargetId) return;
-  await apiFetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
+  let res;
+  try {
+    res = await apiFetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
+  } catch (err) {
+    alert(`Could not remove target: ${err.message}`);
+    return;
+  }
+  if (!res.ok && res.status !== 404) {
+    alert(`Could not remove target (HTTP ${res.status})`);
+    return;
+  }
   hopSelections.delete(activeTargetId);
   lastSweepAt.delete(activeTargetId);
   activeTargetId = null;

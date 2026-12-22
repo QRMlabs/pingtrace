@@ -25,6 +25,9 @@ pool: asyncpg.Pool | None = None
 # (init.sql only runs the very first time the pgdata volume is created).
 MIGRATIONS = [
     "ALTER TABLE targets ADD COLUMN IF NOT EXISTS protocol VARCHAR(8) NOT NULL DEFAULT 'icmp'",
+    # Set when a target is removed: it disappears from the UI and stops being polled at once,
+    # while its (possibly very large) history is deleted in the background. See purge_target.
+    "ALTER TABLE targets ADD COLUMN IF NOT EXISTS deleting BOOLEAN NOT NULL DEFAULT FALSE",
     # Marks the destination's sample in each sweep. NULL on rows recorded before this column.
     "ALTER TABLE ping_samples ADD COLUMN IF NOT EXISTS is_dest BOOLEAN",
     # Route changes: one row each time the router answering at a hop position changes.
@@ -274,11 +277,40 @@ async def get_active_targets() -> list[dict]:
         SELECT id, host, alias, protocol, interval_sec, warn_ms, bad_ms,
                fail_threshold, recover_threshold
         FROM targets
-        WHERE is_active = TRUE
+        WHERE is_active = TRUE AND NOT deleting
         ORDER BY id ASC
         """
     )
     return [dict(r) for r in rows]
+
+
+# Deleting a target's history can take minutes: months of 1-second samples, much of it in
+# compressed chunks. Doing it in the DELETE request (as one ON DELETE CASCADE) ran into the
+# pool's 15s command_timeout, which rolled it back, so the target never went away and kept
+# being polled. Instead the request only flags the target, and this does the slow part.
+PURGE_TIMEOUT = 3600  # seconds per statement
+
+
+async def purge_target(target_id: int) -> None:
+    """Delete a target flagged `deleting`, and all its data. Safe to re-run after a crash."""
+    p = await init_pool()
+    async with p.acquire(timeout=30) as conn:
+        # Deleting from compressed chunks decompresses rows; don't let TimescaleDB's
+        # per-transaction safety limit abort a big purge (session setting, reset on release)
+        await conn.execute("SET timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
+        for table in ("ping_samples", "route_changes", "hop_route_stats", "hop_states"):
+            await conn.execute(f"DELETE FROM {table} WHERE target_id = $1", target_id, timeout=PURGE_TIMEOUT)
+        # Anything a sweep still in flight wrote meanwhile goes with the cascade here
+        await conn.execute(
+            "DELETE FROM targets WHERE id = $1 AND deleting", target_id, timeout=PURGE_TIMEOUT
+        )
+    logger.info("Deleted target_id=%s and its history", target_id)
+
+
+async def pending_purges() -> list[int]:
+    """Targets whose deletion was interrupted (e.g. by a restart)."""
+    p = await init_pool()
+    return [r["id"] for r in await p.fetch("SELECT id FROM targets WHERE deleting")]
 
 
 async def record_hop_sweep(target: dict, hubs: list[dict]) -> list[dict]:
