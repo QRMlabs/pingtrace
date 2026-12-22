@@ -1,7 +1,7 @@
 
 ### Known Issues
-#### at the moment - none?
-weird.
+#### sticky pins vs. DNS that only hands out part of the list
+Hostname targets get "pinned" to one IP now (see below), and the pin only moves when DNS stops returning it. Problem: some big services have a pool of like 30 addresses and only hand you a random 8 of them on each lookup. So a perfectly good pinned IP can just... not show up in one answer, and we'll re-pin anyway. You'd see extra yellow "endpoint change" ticks for no real reason. Fix would be something like "only move after it's missing 2 checks in a row" or "remember everything seen in the last hour." Not doing it yet. The CDN that started all this returns the same handful every time, so it's fine there.
 
 ### Wishlist - Things I want to do
 #### Sessions
@@ -21,6 +21,9 @@ In Trace View, let me check boxes on hops across *any* of the displayed targets 
 - Probably reuses Selectable's graph pane: the draggable divider, auto-scale, and pop-out buttons.
 - Each graph's title needs to say which target it belongs to.
 - Should follow routers like Selectable does (pinned by router, not hop position), and remember the checked hops per target.
+
+#### track every address a hostname resolves to
+Right now a hostname with 4 A records gets pinned to one of them. What I'd actually like for CDN / load balanced stuff is the option to trace *all* of them, grouped under the hostname, so I can tell if it's one box being dumb or the whole thing. Costs N times the pinging, and the set of addresses changes over time, so there's some thinking to do about adding/retiring addresses. Later.
 
 ### Implemented changes / fixes
 Things that used to be on the lists above and are now done, newest first. Each one has a commit ID (`git show <id>` to see it). The [CHANGELOG](CHANGELOG.md) has the full details.
@@ -50,6 +53,7 @@ Things that used to be on the lists above and are now done, newest first. Each o
 - **Control over the containers**: DB user, password, and name, web port and bind address, max hops, `mtr` timeout, pool size, and container name prefix are all set in `.env`. See "configure" below. (`2d9e521`)
 
 #### Problems fixed
+- **The destination kept changing on hostnames with multiple A records**: A site I was testing has 4 addresses (all the same CDN), and `mtr` looked the name up fresh on every single run, so the "destination" was a different box from one sweep to the next. Its stats were a blend of all 4, the swaps got counted as route changes, and every sweep was a DNS lookup (~170k a day per target at 1s, all for nothing). Now hostnames get **sticky pinned**: resolved once when added, traced by IP, and re-checked every 5 minutes. The pin only moves if DNS stops returning that IP, and when it does, that's logged as an *endpoint change* (yellow tick on the destination graph, with its own checkbox) instead of a route change. IPv4 gets pinned unless the name only has IPv6. The dropdown shows what's actually being traced, like `example.com → 203.0.113.10 (1 of 4)`, and the destination row gets a little `pinned` tag (hover it for the full list), so a screenshot answers "wait, what are we actually pinging?" on its own. If DNS breaks, it keeps tracing the pinned IP and `/health` shows a warning. (`04b613d`)
 - **The ✕ button didn't actually delete a target**: pick a target, hit ✕, and it just... kept pinging. Forever. Deleting a target also deleted all of its history in one go, and with weeks of 1-second samples that took longer than the database's 15-second limit, so the whole delete got rolled back and the UI didn't bother telling anyone. Now ✕ removes the target right away (polling stops within a second) and the history gets cleaned up in the background. If the app restarts mid-cleanup it picks up where it left off. Adding the same host back while it's still being cleaned up tells you to wait a minute. (`6a55d0f`)
 - **Typo'd hostnames got added and then did nothing**: I added a `.com` that turned out to be a `.ca`, and it just sat there saying "waiting for data." Now hostnames get looked up before they're added, and if it doesn't resolve you get red **NXDOMAIN** text next to the input instead of a target that never does anything. IP addresses skip the check. Fun side note: Docker + Tailscale's DNS can take ~8 seconds to say "nope" for some names, so give it a sec. (`0141520`)
 - **Graphs could show the wrong router when the path changed**: hops were tracked by position, so when a router appeared or disappeared partway along the route, graphs and selections picked up a neighboring router's data. Hops are now tracked by router, so checkmarks and graphs follow it. Unanswered probes count against the router last seen at that position, so rows no longer flicker to `???`. Details: [docs/hop-identity.md](docs/hop-identity.md).
