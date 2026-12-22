@@ -23,6 +23,10 @@ const CHARTS_HEIGHT_KEY = "pingtrace-charts-height";
 const AUTO_SCALE_KEY = "pingtrace-autoscale";
 const DEFAULT_CHART_HEIGHT = 160;
 
+// Route-change ticks on graphs: on/off, toggled from any graph's legend, remembered
+const ROUTE_MARKERS_KEY = "pingtrace-route-markers";
+let showRouteMarkers = localStorage.getItem(ROUTE_MARKERS_KEY) !== "0";
+
 function selectedHopsFor(targetId) {
   if (!hopSelections.has(targetId)) hopSelections.set(targetId, new Set());
   return hopSelections.get(targetId);
@@ -691,30 +695,33 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   }
   ctx.textAlign = "left";
 
+  // Route-change markers: a short tick just below the plot's bottom edge, in the middle of
+  // each time slice where the route changed (at or before this hop on the path). Drawn
+  // outside the plot box so it can never overlap the latency line or loss bars, and a fixed
+  // 5px tall so it stays visible at any graph size (a % of the plot height would be ~1px).
+  if (showRouteMarkers && markers && markers.length) {
+    const mBucket = seriesData.bucketSec || 1;
+    const baseY = padT + plotH;
+    ctx.save();
+    ctx.strokeStyle = routeColor;
+    ctx.lineWidth = 2;
+    for (const t of markers) {
+      if (t < startSec) continue;
+      const x = Math.round(xForTime(t + mBucket / 2));
+      if (x < padL || x > padL + plotW) continue;
+      ctx.beginPath();
+      ctx.moveTo(x, baseY + 1);
+      ctx.lineTo(x, baseY + 6);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // Clip data drawing strictly inside the plot box
   ctx.save();
   ctx.beginPath();
   ctx.rect(padL, padT, plotW, plotH);
   ctx.clip();
-
-  // Route-change markers: a thin vertical line in the middle of each time slice where the
-  // route changed (at or before this hop on the path)
-  if (markers && markers.length) {
-    const mBucket = seriesData.bucketSec || 1;
-    ctx.save();
-    ctx.strokeStyle = routeColor;
-    ctx.globalAlpha = 0.85;
-    ctx.lineWidth = 1.5;
-    for (const t of markers) {
-      if (t < startSec) continue;
-      const x = Math.round(xForTime(t + mBucket / 2)) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x, padT);
-      ctx.lineTo(x, padT + plotH);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
 
   // Packet Loss vertical red bars: one per bucket, exactly as wide as the bucket's time
   // slice, with height = share of probes lost in it. (Previously each bar was at least 2px
@@ -804,13 +811,21 @@ function renderChartCards(items) {
         <div class="chart-card-header">
           <strong class="chart-title"></strong>
           <span class="chart-meta">
-            <span class="route-legend hidden" title="Vertical lines mark when the route changed at or before this hop">┃ route change</span>
+            <label class="route-legend hidden" title="Ticks below the graph mark when the route changed at or before this hop. Uncheck to hide them on all graphs."><input type="checkbox" class="route-toggle" /> ╹ route change</label>
             <span class="chart-window-label"></span>
             ${item.popout ? `<button class="popout-btn" title="Pop out this graph into its own window">⧉</button>` : ""}
           </span>
         </div>
         <canvas></canvas>
       `;
+      const routeLegend = card.querySelector(".route-legend");
+      routeLegend.addEventListener("click", (e) => e.stopPropagation()); // don't open the graph
+      routeLegend.querySelector(".route-toggle").addEventListener("change", (e) => {
+        showRouteMarkers = e.target.checked;
+        localStorage.setItem(ROUTE_MARKERS_KEY, showRouteMarkers ? "1" : "0");
+        document.querySelectorAll(".route-toggle").forEach((cb) => (cb.checked = showRouteMarkers));
+        redrawCharts();
+      });
       const popBtn = card.querySelector(".popout-btn");
       if (popBtn) {
         popBtn.addEventListener("click", (e) => {
@@ -825,6 +840,7 @@ function renderChartCards(items) {
     }
     card.querySelector(".chart-title").textContent = item.title;
     card.querySelector(".route-legend").classList.toggle("hidden", !(item.markers && item.markers.length));
+    card.querySelector(".route-toggle").checked = showRouteMarkers;
     card.querySelector(".chart-window-label").textContent = isAbsolute() ? rangeLabel() : `Window: ${rangeLabel()}`;
     card._chart = item;
     container.appendChild(card); // (re)append keeps cards in the requested order

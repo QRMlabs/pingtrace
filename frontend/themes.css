@@ -359,6 +359,17 @@ td.route-changed {
 .route-legend {
   color: var(--route-changed);
   font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.route-legend input {
+  margin: 0;
+  accent-color: var(--route-changed);
+  cursor: pointer;
 }
 
 .status-up {
