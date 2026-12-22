@@ -8,9 +8,13 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Awaitable
 
-from backend import db
+from backend import db, resolve
 
 logger = logging.getLogger("pingtrace.worker")
+
+# After a failed lookup for a target that has no pin yet, wait this long before retrying
+# (instead of hammering DNS every sweep while it's down)
+DNS_RETRY_SEC = 30.0
 
 # Hard ceiling on a single mtr run. If mtr hangs past this, it is killed so it can't pile up.
 MTR_TIMEOUT_SEC = float(os.getenv("PINGTRACE_MTR_TIMEOUT", "10"))
@@ -42,6 +46,10 @@ class TraceManager:
         # Health bookkeeping (exposed via /health)
         self.last_ok_at: dict[int, float] = {}  # target_id -> time.time() of last recorded sweep
         self.last_error: dict[int, str] = {}  # target_id -> most recent failure message
+        # Sticky DNS pin bookkeeping (see backend/resolve.py)
+        self.dns_error: dict[int, str] = {}  # target_id -> last DNS re-check failure
+        self._dns_checked_at: dict[int, float] = {}  # target_id -> loop time of last lookup
+        self._dns_checking: set[int] = set()
         self.supervisor_ok_at: float | None = None
         # Kill switch: when paused, no mtr runs at all. Saved in the DB so it survives
         # page reloads and container restarts.
@@ -116,6 +124,8 @@ class TraceManager:
                         _, task = self._tasks.pop(tid)
                         self.last_ok_at.pop(tid, None)
                         self.last_error.pop(tid, None)
+                        self.dns_error.pop(tid, None)
+                        self._dns_checked_at.pop(tid, None)
                         task.cancel()
                         logger.info("Stopped worker for target_id=%s", tid)
 
@@ -160,6 +170,67 @@ class TraceManager:
         finally:
             self._dns_inflight.discard(ip_addr)
 
+    async def _refresh_pin(self, target_id: int) -> None:
+        """Look the target's hostname up again and keep or move its pin. Raises ResolveError."""
+        loop = asyncio.get_running_loop()
+        self._dns_checked_at[target_id] = loop.time()
+        target = self._targets.get(target_id)
+        if target is None:
+            return
+        host, current = target["host"], target.get("resolved_ip")
+        addrs = await resolve.lookup(host)
+        ip = resolve.choose_pin(addrs, current)
+        await db.save_resolution(target_id, ip, addrs, current)
+        self.dns_error.pop(target_id, None)
+        # The supervisor reloads targets from the DB every second; update now so the next
+        # sweep already uses the new pin
+        if target_id in self._targets:
+            self._targets[target_id] = {**self._targets[target_id], "resolved_ip": ip, "resolved_addrs": addrs}
+        if current is None:
+            logger.info("Pinned %s to %s (%d address%s)", host, ip, len(addrs), "" if len(addrs) == 1 else "es")
+        elif ip != current:
+            logger.info("Endpoint for %s moved %s -> %s (DNS no longer returns %s)", host, current, ip, current)
+
+    async def _recheck_pin_bg(self, target_id: int) -> None:
+        """Periodic re-check. On failure keep tracing the current pin and report it."""
+        self._dns_checking.add(target_id)
+        try:
+            await self._refresh_pin(target_id)
+        except resolve.ResolveError as exc:
+            self.dns_error[target_id] = str(exc)
+            logger.warning("DNS re-check failed (still tracing the pinned IP): %s", exc)
+        except Exception as exc:
+            self.dns_error[target_id] = str(exc)
+            logger.error("DNS re-check error for target_id=%s: %s", target_id, exc)
+        finally:
+            self._dns_checking.discard(target_id)
+
+    async def _trace_address(self, target_id: int, target: dict) -> str | None:
+        """What mtr should trace: the host itself for IP targets, else the pinned IP.
+        None if a hostname has no pin yet and can't be resolved right now."""
+        host = target["host"]
+        if resolve.is_ip(host):
+            return host
+        loop = asyncio.get_running_loop()
+        pin = target.get("resolved_ip")
+        last_check = self._dns_checked_at.get(target_id)
+        if pin is None:
+            if last_check is not None and loop.time() - last_check < DNS_RETRY_SEC:
+                return None
+            try:
+                await self._refresh_pin(target_id)
+            except resolve.ResolveError as exc:
+                self.dns_error[target_id] = str(exc)
+                self.last_error[target_id] = str(exc)
+                logger.warning("%s (retrying in %ss)", exc, int(DNS_RETRY_SEC))
+                return None
+            return self._targets.get(target_id, {}).get("resolved_ip")
+        due = last_check is None or loop.time() - last_check >= resolve.DNS_RECHECK_SEC
+        if due and target_id not in self._dns_checking:
+            self._dns_checked_at[target_id] = loop.time()
+            self._spawn_bg(self._recheck_pin_bg(target_id))
+        return pin
+
     async def _run_mtr(
         self, host: str, proto_flags: list[str], grace_sec: float
     ) -> tuple[int | None, bytes, bytes]:
@@ -202,9 +273,17 @@ class TraceManager:
             try:
                 proto = target.get("protocol") or "icmp"
                 proto_flags = ["-u"] if proto == "udp" else (["-T", "-P", "443"] if proto == "tcp" else [])
-                returncode, stdout, stderr = await self._run_mtr(host, proto_flags, grace_time_for(interval))
+                address = await self._trace_address(target_id, target)
+                if address is None:
+                    returncode, stdout, stderr = None, b"", b""  # no address yet; skip this sweep
+                else:
+                    returncode, stdout, stderr = await self._run_mtr(
+                        address, proto_flags, grace_time_for(interval)
+                    )
 
-                if returncode == 0 and stdout:
+                if address is None:
+                    pass  # error already recorded by _trace_address
+                elif returncode == 0 and stdout:
                     data = json.loads(stdout.decode("utf-8"))
                     hubs = data.get("report", {}).get("hubs", [])
                     live_hops = await db.record_hop_sweep(target, hubs)
@@ -225,6 +304,7 @@ class TraceManager:
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                             "target_id": target_id,
                             "host": host,
+                            "address": address,
                             "hops": live_hops,
                         }
                     )

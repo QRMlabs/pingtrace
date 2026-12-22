@@ -356,9 +356,53 @@ td.route-changed {
   cursor: help;
 }
 
+.add-target-error {
+  color: var(--down-color);
+  font-size: 12px;
+  font-weight: 700;
+  align-self: center;
+}
+
+.pin-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border: 1px solid var(--border-color);
+  border-radius: 3px;
+  color: var(--text-secondary);
+  cursor: help;
+}
+
+.route-legend,
+.endpoint-legend {
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.route-legend input,
+.endpoint-legend input {
+  margin: 0;
+  cursor: pointer;
+}
+
 .route-legend {
   color: var(--route-changed);
-  font-size: 11px;
+}
+
+.route-legend input {
+  accent-color: var(--route-changed);
+}
+
+.endpoint-legend {
+  color: var(--cur-marker);
+}
+
+.endpoint-legend input {
+  accent-color: var(--cur-marker);
 }
 
 .status-up {

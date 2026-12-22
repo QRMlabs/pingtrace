@@ -12,11 +12,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend import db
+from backend import db, resolve
 from backend.worker import trace_manager
 
 # Timestamped app logs (worker start/stop, mtr failures, supervisor errors)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("pingtrace.api")
 
 
 class TargetCreate(BaseModel):
@@ -29,10 +30,32 @@ class TargetCreate(BaseModel):
     recover_threshold: int = Field(default=2, ge=1, le=20)
 
 
+_purge_tasks: dict[int, asyncio.Task] = {}
+
+
+def _start_purge(target_id: int) -> None:
+    if target_id in _purge_tasks:
+        return
+
+    async def run():
+        try:
+            await db.purge_target(target_id)
+        except Exception as exc:
+            # The target stays hidden and flagged; the purge is retried on next startup
+            logger.error("Deleting target_id=%s failed: %s", target_id, exc)
+        finally:
+            _purge_tasks.pop(target_id, None)
+
+    _purge_tasks[target_id] = asyncio.create_task(run())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.started_at = time.time()
     await db.init_pool()
+    # Finish deleting any target whose purge was cut short by a restart
+    for tid in await db.pending_purges():
+        _start_purge(tid)
     await trace_manager.start()
     yield
     await trace_manager.stop()
@@ -102,9 +125,11 @@ async def health():
                 "id": tid,
                 "host": t["host"],
                 "interval_sec": t["interval_sec"],
+                "resolved_ip": t.get("resolved_ip"),
                 "seconds_since_last_sweep": age,
                 "stale": stale,
                 "last_error": trace_manager.last_error.get(tid),
+                "dns_error": trace_manager.dns_error.get(tid),
             }
         )
     started_at = getattr(app.state, "started_at", now)
@@ -115,6 +140,8 @@ async def health():
             problems.append("no target is collecting data: " + ", ".join(stale_hosts))
         elif stale_hosts:
             warnings.append("no recent data for: " + ", ".join(stale_hosts))
+    # A failed DNS re-check isn't fatal (the pinned IP is still traced), but worth showing
+    warnings.extend(f"DNS: {msg}" for msg in trace_manager.dns_error.values())
 
     total_procs, zombies = _process_counts()
     if zombies > 50:
@@ -142,8 +169,22 @@ async def health():
 @app.get("/api/targets")
 async def list_targets():
     p = await db.init_pool()
-    rows = await p.fetch("SELECT * FROM targets ORDER BY id ASC")
+    rows = await p.fetch("SELECT * FROM targets WHERE NOT deleting ORDER BY id ASC")
     return [dict(r) for r in rows]
+
+
+async def _resolve_new_target(host: str) -> tuple[str | None, list[str] | None]:
+    """Resolve a hostname being added: refuses names that don't resolve (so a typo isn't
+    added and polled forever) and returns (pin, all addresses) for the sticky pin.
+    IP addresses are taken as-is: (None, None). Takes up to resolve.DNS_TIMEOUT_SEC; the UI
+    allows 20s for the add request."""
+    if resolve.is_ip(host):
+        return None, None
+    try:
+        addrs = await resolve.lookup(host)
+    except resolve.ResolveError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return resolve.choose_pin(addrs, None), addrs
 
 
 @app.post("/api/targets", status_code=201)
@@ -151,11 +192,17 @@ async def create_target(payload: TargetCreate):
     p = await db.init_pool()
     host = payload.host.strip()
     alias = payload.alias.strip() if payload.alias else None
+    if await p.fetchval("SELECT 1 FROM targets WHERE host = $1 AND deleting", host):
+        raise HTTPException(
+            status_code=409, detail=f"{host} is still being removed; try again in a minute"
+        )
+    resolved_ip, resolved_addrs = await _resolve_new_target(host)
     try:
         row = await p.fetchrow(
             """
-            INSERT INTO targets (host, alias, interval_sec, warn_ms, bad_ms, fail_threshold, recover_threshold)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO targets (host, alias, interval_sec, warn_ms, bad_ms, fail_threshold,
+                                 recover_threshold, resolved_ip, resolved_addrs, resolved_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::varchar, $9::text[], CASE WHEN $8::varchar IS NULL THEN NULL ELSE NOW() END)
             RETURNING *
             """,
             host,
@@ -165,6 +212,8 @@ async def create_target(payload: TargetCreate):
             payload.bad_ms,
             payload.fail_threshold,
             payload.recover_threshold,
+            resolved_ip,
+            resolved_addrs,
         )
         return dict(row)
     except Exception as exc:
@@ -184,7 +233,7 @@ class TargetUpdate(BaseModel):
 @app.patch("/api/targets/{target_id}")
 async def update_target(target_id: int, payload: TargetUpdate):
     p = await db.init_pool()
-    row = await p.fetchrow("SELECT * FROM targets WHERE id = $1", target_id)
+    row = await p.fetchrow("SELECT * FROM targets WHERE id = $1 AND NOT deleting", target_id)
     if not row:
         raise HTTPException(status_code=404, detail="Target not found")
 
@@ -210,9 +259,12 @@ async def update_target(target_id: int, payload: TargetUpdate):
 @app.delete("/api/targets/{target_id}")
 async def delete_target(target_id: int):
     p = await db.init_pool()
-    res = await p.execute("DELETE FROM targets WHERE id = $1", target_id)
-    if res == "DELETE 0":
+    # Flag it (instant): it leaves the UI, and the supervisor stops its worker within a
+    # second. The history is deleted in the background (see db.purge_target).
+    res = await p.execute("UPDATE targets SET deleting = TRUE WHERE id = $1 AND NOT deleting", target_id)
+    if res == "UPDATE 0":
         raise HTTPException(status_code=404, detail="Target not found")
+    _start_purge(target_id)
     return {"deleted": target_id}
 
 
@@ -415,7 +467,7 @@ async def get_all_states():
         FROM hop_states hs
         JOIN targets t ON t.id = hs.target_id
         LEFT JOIN hop_route_stats rs ON rs.target_id = hs.target_id AND rs.hop_number = hs.hop_number
-        WHERE t.is_active = TRUE
+        WHERE t.is_active = TRUE AND NOT t.deleting
         ORDER BY hs.target_id ASC, hs.hop_number ASC
         """
     )
@@ -453,7 +505,8 @@ async def get_target_history(
              Also "positions": {key: current hop number} for keys in the path now.
       dest_only=true: just the destination, as "hops" key 0, plus dest_hop.
     Always includes "route_changes": [[bucket_time, lowest hop that changed], ...] for
-    drawing route-change markers.
+    drawing route-change markers, and "endpoint_changes": [[time, old_ip, new_ip], ...]
+    for times the pinned destination IP moved (see backend/resolve.py).
     Buckets of a minute or more are read from the 1-minute rollup.
     """
     if by not in ("hop", "ip"):
@@ -543,6 +596,17 @@ async def get_target_history(
         str(bucket_sec), target_id, start_dt, end_dt,
     )
     body["route_changes"] = [[round(r["b"].timestamp(), 2), r["hop"]] for r in changes]
+    endpoints = await p.fetch(
+        """
+        SELECT time, old_ip, new_ip FROM endpoint_changes
+        WHERE target_id = $1 AND time >= $2 AND time < $3
+        ORDER BY time
+        """,
+        target_id, start_dt, end_dt,
+    )
+    body["endpoint_changes"] = [
+        [round(r["time"].timestamp(), 2), r["old_ip"], r["new_ip"]] for r in endpoints
+    ]
     return body
 
 

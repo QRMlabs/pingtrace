@@ -23,13 +23,35 @@ const CHARTS_HEIGHT_KEY = "pingtrace-charts-height";
 const AUTO_SCALE_KEY = "pingtrace-autoscale";
 const DEFAULT_CHART_HEIGHT = 160;
 
+// Route-change ticks on graphs: on/off, toggled from any graph's legend, remembered
+const ROUTE_MARKERS_KEY = "pingtrace-route-markers";
+let showRouteMarkers = localStorage.getItem(ROUTE_MARKERS_KEY) !== "0";
+// Endpoint-change ticks (the pinned destination IP moved): same idea, own toggle
+const ENDPOINT_MARKERS_KEY = "pingtrace-endpoint-markers";
+let showEndpointMarkers = localStorage.getItem(ENDPOINT_MARKERS_KEY) !== "0";
+
 function selectedHopsFor(targetId) {
   if (!hopSelections.has(targetId)) hopSelections.set(targetId, new Set());
   return hopSelections.get(targetId);
 }
 
 function targetLabel(t) {
-  return t.alias ? `${t.alias} (${t.host})` : t.host;
+  return (t.alias ? `${t.alias} (${t.host})` : t.host) + pinText(t);
+}
+
+// Sticky DNS pin: a hostname target is traced at one IP, kept while DNS still returns it
+// (see backend/resolve.py). " → 203.0.113.10 (1 of 4)", or "" for IP-address targets.
+function pinText(t) {
+  if (!t?.resolved_ip || t.resolved_ip === t.host) return "";
+  const n = (t.resolved_addrs || []).length;
+  return ` → ${t.resolved_ip}${n > 1 ? ` (1 of ${n})` : ""}`;
+}
+
+function pinTitle(t) {
+  const addrs = (t.resolved_addrs || []).join(", ");
+  const checked = t.resolved_at ? formatLocal(Date.parse(t.resolved_at) / 1000) : "?";
+  return `${t.host} is traced at ${t.resolved_ip}, kept as long as DNS still returns it. ` +
+    `DNS returned: ${addrs || "?"} (last checked ${checked}).`;
 }
 
 // Route-change info for a table row (lifetime, since the target was added)
@@ -183,7 +205,7 @@ async function loadTargets() {
   targets.forEach((t) => {
     const opt = document.createElement("option");
     opt.value = t.id;
-    opt.textContent = t.alias ? `${t.alias} (${t.host})` : t.host;
+    opt.textContent = targetLabel(t);
     select.appendChild(opt);
   });
 
@@ -321,16 +343,35 @@ function openAbsoluteRangeDialog() {
   dlg.showModal();
 }
 
+function showAddTargetError(msg) {
+  const el = document.getElementById("addTargetError");
+  el.textContent = msg || "";
+  el.classList.toggle("hidden", !msg);
+}
+// Editing the host clears a previous error
+document.getElementById("newHostInput").addEventListener("input", () => showAddTargetError(null));
+
 document.getElementById("addTargetBtn").addEventListener("click", async () => {
   const host = document.getElementById("newHostInput").value.trim();
   const alias = document.getElementById("newAliasInput").value.trim();
   if (!host) return;
 
-  const res = await apiFetch("/api/targets", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ host, alias: alias || null }),
-  });
+  const btn = document.getElementById("addTargetBtn");
+  btn.disabled = true; // the backend resolves the hostname first, which can take a moment
+  showAddTargetError(null);
+  let res;
+  try {
+    res = await apiFetch("/api/targets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host, alias: alias || null }),
+    }, 20000); // allow for the backend's DNS check (up to 10s)
+  } catch (err) {
+    showAddTargetError(`Could not add target: ${err.message}`);
+    return;
+  } finally {
+    btn.disabled = false;
+  }
 
   if (res.ok) {
     const created = await res.json();
@@ -338,12 +379,26 @@ document.getElementById("addTargetBtn").addEventListener("click", async () => {
     document.getElementById("newAliasInput").value = "";
     activeTargetId = created.id;
     await loadTargets();
+  } else {
+    const body = await res.json().catch(() => ({}));
+    const detail = typeof body.detail === "string" ? body.detail : null; // 422 validation errors are lists
+    showAddTargetError(detail || `Could not add target (HTTP ${res.status})`);
   }
 });
 
 document.getElementById("deleteTargetBtn").addEventListener("click", async () => {
   if (!activeTargetId) return;
-  await apiFetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
+  let res;
+  try {
+    res = await apiFetch(`/api/targets/${activeTargetId}`, { method: "DELETE" });
+  } catch (err) {
+    alert(`Could not remove target: ${err.message}`);
+    return;
+  }
+  if (!res.ok && res.status !== 404) {
+    alert(`Could not remove target (HTTP ${res.status})`);
+    return;
+  }
   hopSelections.delete(activeTargetId);
   lastSweepAt.delete(activeTargetId);
   activeTargetId = null;
@@ -401,7 +456,11 @@ function renderHopRowHTML(h, targetObj, treePrefix = "") {
     <td><input type="checkbox" ${isSelected ? "checked" : ""} /></td>
     <td class="mono">${hopCol}</td>
     <td class="${statusClass}">${h.status}</td>
-    <td${ipCellAttrs(h)} style="${ipStyle}">${h.ip_address}</td>
+    <td${ipCellAttrs(h)} style="${ipStyle}">${h.ip_address}${
+      h.key === "dest" && pinText(targetObj)
+        ? ` <span class="pin-tag" title="${pinTitle(targetObj)}">pinned</span>`
+        : ""
+    }</td>
     <td style="color: var(--text-secondary)">${h.hostname || ""}</td>
     <td class="mono">${fmt(h.avg_ms)}</td>
     <td class="mono">${fmt(h.min_ms)}</td>
@@ -678,30 +737,38 @@ function drawHopCanvas(canvas, seriesData, target, height = DEFAULT_CHART_HEIGHT
   }
   ctx.textAlign = "left";
 
+  // Route-change / endpoint-change markers: a short tick just below the plot's bottom edge.
+  // Route changes sit in the middle of the time slice where the route changed (at or
+  // before this hop on the path); endpoint changes (the pinned destination IP moved, see
+  // backend/resolve.py) at their exact time, in their own color. Drawn outside the plot box
+  // so they can never overlap the latency line or loss bars, and a fixed 5px tall so they
+  // stay visible at any graph size (a % of the plot height would be ~1px).
+  if (markers && markers.length) {
+    const mBucket = seriesData.bucketSec || 1;
+    const endpointColor = styles.getPropertyValue("--cur-marker").trim();
+    const baseY = padT + plotH;
+    ctx.save();
+    ctx.lineWidth = 2;
+    for (const m of markers) {
+      const isRoute = m.kind === "route";
+      if (isRoute ? !showRouteMarkers : !showEndpointMarkers) continue;
+      if (m.t < startSec) continue;
+      const x = Math.round(xForTime(isRoute ? m.t + mBucket / 2 : m.t));
+      if (x < padL || x > padL + plotW) continue;
+      ctx.strokeStyle = isRoute ? routeColor : endpointColor;
+      ctx.beginPath();
+      ctx.moveTo(x, baseY + 1);
+      ctx.lineTo(x, baseY + 6);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // Clip data drawing strictly inside the plot box
   ctx.save();
   ctx.beginPath();
   ctx.rect(padL, padT, plotW, plotH);
   ctx.clip();
-
-  // Route-change markers: a thin vertical line in the middle of each time slice where the
-  // route changed (at or before this hop on the path)
-  if (markers && markers.length) {
-    const mBucket = seriesData.bucketSec || 1;
-    ctx.save();
-    ctx.strokeStyle = routeColor;
-    ctx.globalAlpha = 0.85;
-    ctx.lineWidth = 1.5;
-    for (const t of markers) {
-      if (t < startSec) continue;
-      const x = Math.round(xForTime(t + mBucket / 2)) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x, padT);
-      ctx.lineTo(x, padT + plotH);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
 
   // Packet Loss vertical red bars: one per bucket, exactly as wide as the bucket's time
   // slice, with height = share of probes lost in it. (Previously each bar was at least 2px
@@ -791,13 +858,29 @@ function renderChartCards(items) {
         <div class="chart-card-header">
           <strong class="chart-title"></strong>
           <span class="chart-meta">
-            <span class="route-legend hidden" title="Vertical lines mark when the route changed at or before this hop">┃ route change</span>
+            <label class="route-legend hidden" title="Ticks below the graph mark when the route changed at or before this hop. Uncheck to hide them on all graphs."><input type="checkbox" class="route-toggle" /> ╹ route change</label>
+            <label class="endpoint-legend hidden" title="Ticks below the graph mark when the destination's pinned IP moved because DNS stopped returning it. Uncheck to hide them on all graphs."><input type="checkbox" class="endpoint-toggle" /> ╹ endpoint change</label>
             <span class="chart-window-label"></span>
             ${item.popout ? `<button class="popout-btn" title="Pop out this graph into its own window">⧉</button>` : ""}
           </span>
         </div>
         <canvas></canvas>
       `;
+      card.querySelectorAll(".route-legend, .endpoint-legend").forEach((legend) =>
+        legend.addEventListener("click", (e) => e.stopPropagation()) // don't open the graph
+      );
+      card.querySelector(".route-toggle").addEventListener("change", (e) => {
+        showRouteMarkers = e.target.checked;
+        localStorage.setItem(ROUTE_MARKERS_KEY, showRouteMarkers ? "1" : "0");
+        document.querySelectorAll(".route-toggle").forEach((cb) => (cb.checked = showRouteMarkers));
+        redrawCharts();
+      });
+      card.querySelector(".endpoint-toggle").addEventListener("change", (e) => {
+        showEndpointMarkers = e.target.checked;
+        localStorage.setItem(ENDPOINT_MARKERS_KEY, showEndpointMarkers ? "1" : "0");
+        document.querySelectorAll(".endpoint-toggle").forEach((cb) => (cb.checked = showEndpointMarkers));
+        redrawCharts();
+      });
       const popBtn = card.querySelector(".popout-btn");
       if (popBtn) {
         popBtn.addEventListener("click", (e) => {
@@ -811,7 +894,11 @@ function renderChartCards(items) {
       }
     }
     card.querySelector(".chart-title").textContent = item.title;
-    card.querySelector(".route-legend").classList.toggle("hidden", !(item.markers && item.markers.length));
+    const kinds = new Set((item.markers || []).map((m) => m.kind));
+    card.querySelector(".route-legend").classList.toggle("hidden", !kinds.has("route"));
+    card.querySelector(".route-toggle").checked = showRouteMarkers;
+    card.querySelector(".endpoint-legend").classList.toggle("hidden", !kinds.has("endpoint"));
+    card.querySelector(".endpoint-toggle").checked = showEndpointMarkers;
     card.querySelector(".chart-window-label").textContent = isAbsolute() ? rangeLabel() : `Window: ${rangeLabel()}`;
     card._chart = item;
     container.appendChild(card); // (re)append keeps cards in the requested order
@@ -834,8 +921,14 @@ function withBucket(series, hist) {
 
 // Route-change marker times relevant to a graph: changes at or before hop `position` on
 // the path (a change upstream affects everything after it). Infinity = all changes.
-function markersFor(hist, position = Infinity) {
-  return (hist.route_changes || []).filter(([, hop]) => hop <= position).map(([t]) => t);
+// Destination graphs also get endpoint changes (the pinned IP moved). Returns
+// [{t, kind: "route" | "endpoint"}].
+function markersFor(hist, position = Infinity, isDest = false) {
+  const route = (hist.route_changes || [])
+    .filter(([, hop]) => hop <= position)
+    .map(([t]) => ({ t, kind: "route" }));
+  const endpoint = isDest ? (hist.endpoint_changes || []).map(([t]) => ({ t, kind: "endpoint" })) : [];
+  return route.concat(endpoint);
 }
 
 function noteServerTime(hist) {
@@ -889,7 +982,7 @@ async function refreshChartsNow() {
         series: withBucket(hist.series[key], hist),
         target,
         view: { start: hist.range_start, end: hist.range_end },
-        markers: markersFor(hist, key === "dest" || hopNow == null ? Infinity : hopNow),
+        markers: markersFor(hist, key === "dest" || hopNow == null ? Infinity : hopNow, key === "dest"),
         popout: { target: targetId, series: key },
       };
     });
@@ -921,7 +1014,7 @@ function overviewFetcher(targetId) {
           series: withBucket(series, hist),
           destHop: series ? hist.dest_hop : null,
           view: { start: hist.range_start, end: hist.range_end },
-          markers: markersFor(hist), // any route change affects the destination
+          markers: markersFor(hist, Infinity, true), // any route change affects the destination
         });
         if (currentView === "overview") renderOverview();
       })
@@ -1010,7 +1103,7 @@ async function refreshPopoutNow() {
     {
       key: "popout", title, series: withBucket(series, hist), target,
       view: { start: hist.range_start, end: hist.range_end },
-      markers: markersFor(hist),
+      markers: markersFor(hist, Infinity, isDest),
     },
   ]);
 }
@@ -1218,7 +1311,7 @@ async function refreshTerminalViewNow() {
     const statusColor = isUp ? "#00ff41" : "#ff3333";
     const timeStr = dest.last_rtt_ms != null ? `${Math.round(dest.last_rtt_ms)} ms` : "—";
     const sinceStr = new Date(dest.state_changed_at).toLocaleTimeString([], { hour12: false });
-    const title = dest.target_alias ? `${dest.target_alias} (${dest.target_host})` : dest.target_host;
+    const title = (dest.target_alias ? `${dest.target_alias} (${dest.target_host})` : dest.target_host) + pinText(targetObj);
     const destSpark = buildAnsiSparkline(hopHistMap[dest.key], targetObj);
 
     // 1. Parent Target Row (Target / Last Hop summary first)
